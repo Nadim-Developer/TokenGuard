@@ -25,11 +25,11 @@ Upstream Model Providers
 
 ## Implemented Security Controls
 
-- **Admin Auth on Management APIs**: `/api/v1/*` management endpoints require a valid admin bearer token (`Authorization: Bearer ...` / `X-Admin-Token`) or signed `HttpOnly` dashboard session cookie (`POST /api/v1/auth/login`).
-- **Encrypted Secret Storage**: Provider API keys and secret settings are encrypted at rest with `cryptography.fernet` (`SecretVault` in `data/.secrets.enc`) and never returned in API responses or written in plaintext to SQLite or logs.
+- **Admin Auth & Strict CSRF Protection**: `/api/v1/*` management endpoints require a valid admin bearer token (`Authorization: Bearer ...` / `X-Admin-Token`) or signed `HttpOnly` cookie (`POST /api/v1/auth/login`); state-changing cookie-authenticated requests enforce strict `(scheme, hostname, port)` `Origin` validation while preserving Bearer/`X-Admin-Token` API clients.
+- **Encrypted Secret Vault with Integrity Guarantees**: Provider API keys and secret settings are encrypted at rest with `cryptography.fernet` (`SecretVault` in `data/.secrets.enc`) using atomic temp-file writes (`fsync` + `replace`) and fail-closed `SecretVaultError` errors on invalid master keys or corrupted stores, never returning plaintext in API responses or overwriting existing vaults on decryption failures.
 - **Log & Error Redaction**: Structured logs and stored error strings automatically mask sensitive keys, `Bearer` tokens, `sk-*`, and `gh*_*` patterns.
 - **Cache Isolation**: Cache keys include a non-reversible `SHA-256` hash of the caller's authorization header, `x-session-tag`, and `x-agent-tag` so responses never leak across users or agents.
-- **Loopback Guardrails & SSRF Validation**: `bind_localhost_only=True` rejects non-loopback proxy/dashboard hosts at startup and via `/api/v1/settings/*`; provider URLs reject non-HTTP(S) schemes and cloud metadata hosts (`169.254.169.254`).
+- **Loopback Guardrails, DNS Rebinding & SSRF Defense**: `bind_localhost_only=True` rejects non-loopback proxy/dashboard hosts at startup and via `/api/v1/settings/*`; provider URLs reject non-HTTP(S) schemes, `@` userinfo, DNS resolution failures, and private/link-local IPv4/IPv6 answers, enforced both at validation time and at TCP connection time via `SafeNetworkBackend`/`SafeHTTPTransport` with TLS SNI verification preserved and redirects disabled (`follow_redirects=False`).
 - **Bounded Execution**: Enforces streaming body size limits (including chunked requests without `Content-Length`), bounded concurrent requests (`TG_PROXY_MAX_CONCURRENT_REQUESTS`), upstream timeouts, capped retries (`<= 3`), and a per-provider circuit breaker.
 
 ## Quick Start
@@ -110,8 +110,9 @@ python run.py add-provider     # Register a provider (encrypts API key in Secret
 # Run full unit + security + integration suite
 pytest tests/ -v
 
-# Lint & type check
+# Lint, format & type check
 ruff check src/ tests/
+ruff format --check src/ tests/
 mypy src/
 ```
 

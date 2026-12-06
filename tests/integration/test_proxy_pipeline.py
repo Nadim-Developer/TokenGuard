@@ -1,4 +1,4 @@
-"""Integration tests for the full TokenGuard proxy, routing, caching, streaming analytics, protection, and HITL pipeline."""
+"""Integration tests for proxy, routing, caching, streaming analytics, protection, and HITL."""
 
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ async def test_end_to_end_proxy_cache_isolation_routing_streaming_and_hitl(
 
                 if body.get("stream"):
                     if body.get("messages", [{}])[-1].get("content") == "FAIL_MID_STREAM":
+
                         class FailingAsyncStream(httpx.AsyncByteStream):
                             async def __aiter__(self):
                                 yield b'data: {"choices":[{"delta":{"content":"Partial"}}]}\n\n'
@@ -63,7 +64,8 @@ async def test_end_to_end_proxy_cache_isolation_routing_streaming_and_hitl(
                     if body.get("messages", [{}])[-1].get("content") == "STREAM_WITH_USAGE":
                         sse = (
                             b'data: {"id":"chatcmpl-u","choices":[{"delta":{"content":"Observed"}}]}\n\n'
-                            b'data: {"id":"chatcmpl-u","choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5,"total_tokens":20}}\n\n'
+                            b'data: {"id":"chatcmpl-u","choices":[],"usage":'
+                            b'{"prompt_tokens":15,"completion_tokens":5,"total_tokens":20}}\n\n'
                             b"data: [DONE]\n\n"
                         )
                     else:
@@ -203,7 +205,11 @@ async def test_end_to_end_proxy_cache_isolation_routing_streaming_and_hitl(
         # 5b. Streaming WITH provider usage -> observed tokens recorded
         r_stream_obs = client.post(
             "/v1/chat/completions",
-            json={"model": "gpt-4o-mini", "stream": True, "messages": [{"role": "user", "content": "STREAM_WITH_USAGE"}]},
+            json={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "STREAM_WITH_USAGE"}],
+            },
             headers={"Authorization": "Bearer caller-A", "x-session-tag": "sess-stream-obs"},
         )
         assert r_stream_obs.status_code == 200

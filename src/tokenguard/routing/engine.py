@@ -148,9 +148,9 @@ class RoutingEngine:
             return False
         if reqs["streaming"] and not model_meta.supports_streaming:
             return False
-        if reqs["min_context"] > 0 and model_meta.context_limit and reqs["min_context"] > model_meta.context_limit:
-            return False
-        return True
+        return not (
+            reqs["min_context"] > 0 and model_meta.context_limit and reqs["min_context"] > model_meta.context_limit
+        )
 
     async def _sort_by_strategy(
         self,
@@ -160,6 +160,7 @@ class RoutingEngine:
         catalog_by_key: dict[tuple[str, str], Model],
     ) -> list[tuple[Provider, str | None]]:
         if strategy == "cost":
+
             def _cost_key(item: tuple[Provider, str | None]) -> float:
                 prov, mod_name = item
                 meta = catalog_by_key.get((prov.id, mod_name or ""))
@@ -223,10 +224,7 @@ class RoutingEngine:
             return False
 
         max_tokens = conditions.get("max_tokens")
-        if max_tokens is not None and (estimated_tokens or 0) > int(max_tokens):
-            return False
-
-        return True
+        return not (max_tokens is not None and (estimated_tokens or 0) > int(max_tokens))
 
 
 routing_engine = RoutingEngine()

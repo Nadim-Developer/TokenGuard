@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import click
 import uvicorn
 
-from tokenguard.config.settings import _is_loopback_host, get_settings, reset_settings
+from tokenguard.config.settings import _is_loopback_host, get_settings
 from tokenguard.core.security import get_admin_token, get_vault, validate_provider_url
+
+_HTTP_OK = 200
 
 
 @click.group()
 @click.version_option(version="0.1.0", prog_name="tokenguard")
 def cli() -> None:
     """TokenGuard - AI Agent Optimization & Protection Platform."""
-    pass
 
 
 @cli.command()
@@ -78,6 +76,7 @@ def dashboard(host: str, port: int, reload: bool) -> None:
 def init_db() -> None:
     """Initialize database tables."""
     import asyncio
+
     from tokenguard.storage.database import init_database
 
     click.echo("Initializing database...")
@@ -94,8 +93,9 @@ def add_provider(provider_name: str, provider_type: str, base_url: str, api_key:
     """Add a new provider configuration."""
     import asyncio
     import uuid
+
     from tokenguard.storage.database import get_session
-    from tokenguard.storage.models import Provider, ProviderType, ProviderStatus
+    from tokenguard.storage.models import Provider, ProviderStatus, ProviderType
 
     clean_url = validate_provider_url(base_url)
 
@@ -133,6 +133,7 @@ def admin_token() -> None:
 def backup_db() -> None:
     """Create a consistent SQLite backup in the backups directory."""
     import asyncio
+
     from tokenguard.storage.database import backup_database
 
     dest = asyncio.run(backup_database())
@@ -143,6 +144,7 @@ def backup_db() -> None:
 def migrate() -> None:
     """Run database migrations."""
     import asyncio
+
     from tokenguard.storage.database import run_migrations
 
     click.echo("Running migrations...")
@@ -166,6 +168,7 @@ def config() -> None:
 def doctor() -> None:
     """Run health checks."""
     import asyncio
+
     import httpx
 
     async def _check() -> None:
@@ -178,7 +181,7 @@ def doctor() -> None:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(f"{base_url}/health")
-                if resp.status_code == 200:
+                if resp.status_code == _HTTP_OK:
                     click.echo(click.style("✓ Proxy health: OK", fg="green"))
                 else:
                     click.echo(click.style(f"✗ Proxy health: HTTP {resp.status_code}", fg="red"))
@@ -189,7 +192,7 @@ def doctor() -> None:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(f"http://{settings.dashboard.host}:{settings.dashboard.port}/")
-                if resp.status_code == 200:
+                if resp.status_code == _HTTP_OK:
                     click.echo(click.style("✓ Dashboard: OK", fg="green"))
                 else:
                     click.echo(click.style(f"✗ Dashboard: HTTP {resp.status_code}", fg="red"))

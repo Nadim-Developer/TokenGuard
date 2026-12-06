@@ -1,7 +1,7 @@
 # TokenGuard — Code-Level Engineering Audit Report
 
 **Audit Date:** 2026-12-06  
-**Baseline Commit:** `ca417d0` (`main`)  
+**Hardening Baseline:** `83006d1` (`main`, after initial `ca417d0` audit pass)  
 **Runtime Audited:** Windows 11 (AppLocker), Python 3.14.7/3.14.9, SQLAlchemy 1.4.54, FastAPI 0.165.0, Starlette 1.10.0, Pydantic 2.14.4
 
 ---
@@ -29,22 +29,22 @@ TokenGuard is structured as a local-first FastAPI gateway (`src/tokenguard/main.
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| FastAPI Gateway & CLI (`run.py`, `cli/main.py`) | Implemented | Working on Windows 11 + SQLAlchemy 1.4 |
-| Encrypted SecretVault & Admin Auth (`core/security.py`) | Implemented | Fernet vault + bearer/cookie auth; needs rate limit & DNS SSRF hardening |
-| OpenAI-Compatible Proxy (`proxy/router.py`) | Partially Complete | Non-streaming works; streaming lacks SSE usage accounting, cancellation/disconnect handling |
-| Provider Adapters (`providers/openai_compatible.py`) | Partially Complete | OpenAI/Azure/OpenRouter work; Anthropic `tool_calls` / response normalization incomplete |
-| Intelligent Routing (`routing/engine.py`) | Partially Complete | Policy matching & fallback work; lacks capability/context-limit filtering & cost/latency strategies |
-| Token Optimization (`optimization/engine.py`) | Partially Complete | Whitespace normalization works; lacks repeated-context/tool dedup and explicit optimization modes |
-| Cache Engine (`cache/engine.py`) | Partially Complete | Scope-isolated exact-first caching works; lacks `max_cache_size_mb` eviction & secret-response exclusion |
-| Agent Protection (`protection/engine.py`) | Partially Complete | Loop, frequency, token volume, budget & emergency stop work; lacks max duration/session request caps & retry tracking |
-| HITL (`hitl/manager.py`) | Partially Complete | Resolve endpoint works; lacks duplicate-approval conflict guard, pending TTL expiry, and audit trail |
-| Dashboard UI (`dashboard/templates/*.html`) | Partially Complete | Core pages render; several `innerHTML` XSS vectors, mock charts, and broken `showRequestDetail` lookup |
+| FastAPI Gateway & CLI (`run.py`, `cli/main.py`) | Implemented & Verified | Working on Windows 11 + SQLAlchemy 1.4 (`init-db`, `backup-db`, `serve`) |
+| Encrypted SecretVault & Admin Auth (`core/security.py`) | Implemented & Verified | Fernet vault (`SecretVaultError` + atomic writes), Bearer/cookie auth, strict CSRF Origin `(scheme, host, port)` validation, DNS/TCP SSRF guard |
+| OpenAI-Compatible Proxy (`proxy/router.py`) | Implemented & Verified | Non-streaming, SSE streaming with usage & cancellation/disconnect accounting, tool calls, fallback routing |
+| Provider Adapters (`providers/base.py`, `openai_compatible.py`) | Implemented & Verified (HTTP mocked in unit/proxy tests; TCP tested locally) | OpenAI, Anthropic (`tool_calls` -> `tool_use`), Azure, OpenRouter, Custom; `SafeNetworkBackend`/`SafeHTTPTransport` connection-time IP check + TLS SNI; `follow_redirects=False`; Anthropic non-streaming OpenAI-response normalization deferred |
+| Intelligent Routing (`routing/engine.py`) | Implemented & Verified | Policy matching, capability/context-limit filtering, `cost`/`latency` strategies, fallback |
+| Token Optimization (`optimization/engine.py`) | Implemented & Verified | Opt-in `off`/`safe`/`aggressive` modes, JSON/code-block preservation, duplicate system/tool removal |
+| Cache Engine (`cache/engine.py`) | Implemented & Verified | Scope-isolated exact-first cache, `max_cache_size_mb` LRU eviction, atomic writes, sensitive-response exclusion |
+| Agent Protection (`protection/engine.py`) | Implemented & Verified | Loop, frequency, retry storm, token volume, budget, max session duration/requests/tokens, emergency stop |
+| HITL (`hitl/manager.py`) | Implemented & Verified | Pending queue, approve/reject/dismiss, duplicate `409 Conflict`, TTL expiry `410 Gone`, ownership `403`, audit trail |
+| Dashboard UI (`dashboard/templates/*.html`) | Implemented & Verified (`200 OK`, XSS escaped) | Core pages, real analytics charts, HITL controls, request detail lookup; provider-edit modal deferred |
 
 ---
 
 ## 3. Prioritized Findings & Remediation Status
 
-> All **P0**, **P1**, and core **P2** items below (except optional provider-edit modal and live paid-API CI tests) were fixed and verified in commit series following `ca417d0`. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [TEST_RESULTS.md](TEST_RESULTS.md), and [REMAINING_ROADMAP.md](REMAINING_ROADMAP.md).
+> All **P0**, **P1**, and core **P2** items below (plus post-`83006d1` hardening for strict CSRF `(scheme, host, port)` validation, `SafeNetworkBackend` DNS-rebinding defense, and fail-closed/atomic `SecretVault` integrity) were implemented and verified locally. Items still deferred or pending external CI verification (`mypy` blocked locally by Windows AppLocker; GitHub Actions multi-OS Python 3.11–3.14 matrix; live paid-API tests) are explicitly listed in [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [REMAINING_ROADMAP.md](REMAINING_ROADMAP.md).
 
 ### P0 — Critical Security, Data-Loss, or Correctness Issues (Resolved)
 1. **P0-1: Streaming Analytics & Disconnect/Cancellation Accounting** (`src/tokenguard/proxy/router.py`)

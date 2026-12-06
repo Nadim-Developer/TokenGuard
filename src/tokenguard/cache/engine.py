@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
-import os
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tokenguard.config.settings import get_settings
 from tokenguard.core.security import redact_secret_text
 from tokenguard.storage.models import CacheEntry
-
 
 _HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -60,7 +59,7 @@ class CacheEngine:
         if tg_cache in ("true", "1", "yes"):
             return True
         temp = body.get("temperature")
-        return temp == 0 or temp == 0.0 or "input" in body
+        return temp in (0, 0.0) or "input" in body
 
     @staticmethod
     def is_response_sensitive(response_headers: dict[str, str] | None, response_body: dict[str, Any]) -> bool:
@@ -72,9 +71,7 @@ class CacheEngine:
         if "no-store" in cc or "private" in cc:
             return True
         serialized = json.dumps(response_body, default=str)
-        if redact_secret_text(serialized) != serialized:
-            return True
-        return False
+        return redact_secret_text(serialized) != serialized
 
     @staticmethod
     def compute_hashes(
@@ -129,11 +126,11 @@ class CacheEngine:
         if not entry:
             return None, key_hash
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if entry.expires_at is not None:
             exp = entry.expires_at
             if exp.tzinfo is None:
-                exp = exp.replace(tzinfo=timezone.utc)
+                exp = exp.replace(tzinfo=UTC)
             if exp <= now:
                 entry.invalidated_at = now
                 entry.invalidation_reason = "expired"
@@ -191,9 +188,9 @@ class CacheEngine:
         payload_path = self._entry_path(key_hash)
         tmp_path = payload_path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp_path, payload_path)
+        tmp_path.replace(payload_path)
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=settings.storage.default_cache_ttl_seconds)
 
         res = await session.execute(select(CacheEntry).where(CacheEntry.key_hash == key_hash))
@@ -234,7 +231,7 @@ class CacheEngine:
         """Evict expired then oldest entries when disk usage exceeds max_cache_size_mb."""
         max_bytes = max(1, get_settings().storage.max_cache_size_mb) * 1024 * 1024
         cache_dir = self._cache_dir()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         evicted = 0
 
         # Purge expired entries first
@@ -273,17 +270,15 @@ class CacheEngine:
         return evicted
 
     def _unlink_file(self, key_hash: str) -> None:
-        try:
+        with contextlib.suppress(ValueError):
             self._entry_path(key_hash).unlink(missing_ok=True)
-        except ValueError:
-            pass
 
     async def invalidate(self, session: AsyncSession, key_hash: str, reason: str = "manual") -> bool:
         res = await session.execute(select(CacheEntry).where(CacheEntry.key_hash == key_hash))
         entry = res.scalar_one_or_none()
         if not entry:
             return False
-        entry.invalidated_at = datetime.now(timezone.utc)
+        entry.invalidated_at = datetime.now(UTC)
         entry.invalidation_reason = reason
         self._unlink_file(key_hash)
         await session.flush()
@@ -298,13 +293,9 @@ class CacheEngine:
 
     async def get_stats(self, session: AsyncSession) -> dict[str, Any]:
         total_entries = (
-            await session.execute(
-                select(func.count(CacheEntry.id)).where(CacheEntry.invalidated_at.is_(None))
-            )
+            await session.execute(select(func.count(CacheEntry.id)).where(CacheEntry.invalidated_at.is_(None)))
         ).scalar() or 0
-        total_hits = (
-            await session.execute(select(func.sum(CacheEntry.hit_count)))
-        ).scalar() or 0
+        total_hits = (await session.execute(select(func.sum(CacheEntry.hit_count)))).scalar() or 0
         savings_rows = (
             await session.execute(
                 select(CacheEntry.hit_count, CacheEntry.estimated_cost_saved_usd).where(
@@ -312,9 +303,7 @@ class CacheEngine:
                 )
             )
         ).all()
-        estimated_savings = sum(
-            float(cost) * max(1, hits) for hits, cost in savings_rows if cost is not None
-        )
+        estimated_savings = sum(float(cost) * max(1, hits) for hits, cost in savings_rows if cost is not None)
         total_size_bytes = sum(f.stat().st_size for f in self._cache_dir().glob("*.json") if f.is_file())
         denom = total_entries + total_hits
         return {

@@ -1,12 +1,14 @@
-"""TokenGuard security primitives: secret vault, admin authentication, rate limiting, and SSRF validation."""
+"""TokenGuard security primitives: vault integrity, admin auth, CSRF, rate limiting, and SSRF protection."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import time
@@ -20,8 +22,12 @@ from fastapi import HTTPException, Request
 from tokenguard.config.settings import Settings, get_settings
 
 
+class SecretVaultError(RuntimeError):
+    """Raised when the encrypted SecretVault cannot be read or decrypted safely."""
+
+
 class SecretVault:
-    """Fernet-encrypted local secret store for provider API keys and secrets."""
+    """Fernet-encrypted local secret store with atomic writes and corruption protection."""
 
     def __init__(self, data_dir: Path, master_key: str | None = None) -> None:
         self.data_dir = data_dir
@@ -39,11 +45,11 @@ class SecretVault:
         if self.key_file.exists():
             return self.key_file.read_bytes().strip()
         key = Fernet.generate_key()
-        self.key_file.write_bytes(key)
-        try:
-            os.chmod(self.key_file, 0o600)
-        except OSError:
-            pass
+        tmp_key = self.key_file.with_suffix(".key.tmp")
+        tmp_key.write_bytes(key)
+        with contextlib.suppress(OSError):
+            tmp_key.chmod(0o600)
+        tmp_key.replace(self.key_file)
         return key
 
     def _read_store(self) -> dict[str, str]:
@@ -51,25 +57,47 @@ class SecretVault:
             return {}
         try:
             raw = self.store_file.read_bytes()
-            if not raw:
-                return {}
-            decrypted = self._fernet.decrypt(raw)
-            data = json.loads(decrypted.decode("utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (InvalidToken, json.JSONDecodeError, OSError):
+        except OSError as exc:
+            raise SecretVaultError(f"Unable to read SecretVault file '{self.store_file}': {exc}") from exc
+
+        if not raw:
             return {}
+
+        try:
+            decrypted = self._fernet.decrypt(raw)
+        except InvalidToken as exc:
+            raise SecretVaultError(
+                f"Failed to decrypt SecretVault '{self.store_file}'. "
+                "Verify TG_SECURITY_MASTER_KEY / .master.key or restore from backup. "
+                "Existing vault file was preserved without overwriting."
+            ) from exc
+
+        try:
+            data = json.loads(decrypted.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SecretVaultError(
+                f"Corrupted JSON payload in SecretVault '{self.store_file}': {exc}. "
+                "Restore from backup; existing vault file was preserved."
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise SecretVaultError(f"Unexpected data structure in SecretVault '{self.store_file}'.")
+        return {str(k): str(v) for k, v in data.items()}
 
     def _write_store(self, data: dict[str, str]) -> None:
         payload = json.dumps(data, sort_keys=True).encode("utf-8")
         encrypted = self._fernet.encrypt(payload)
-        self.store_file.write_bytes(encrypted)
-        try:
-            os.chmod(self.store_file, 0o600)
-        except OSError:
-            pass
+        tmp_file = self.store_file.with_suffix(".enc.tmp")
+        with tmp_file.open("wb") as handle:
+            handle.write(encrypted)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with contextlib.suppress(OSError):
+            tmp_file.chmod(0o600)
+        tmp_file.replace(self.store_file)
 
     def store_secret(self, ref: str, plaintext: str) -> str:
-        """Encrypt and persist a secret under the given reference ID."""
+        """Encrypt and atomically persist a secret without clobbering unreadable vaults."""
         if not plaintext:
             return ref
         data = self._read_store()
@@ -118,11 +146,11 @@ def get_admin_token(settings: Settings | None = None) -> str:
             return existing
 
     token = secrets.token_urlsafe(32)
-    token_file.write_text(token, encoding="utf-8")
-    try:
-        os.chmod(token_file, 0o600)
-    except OSError:
-        pass
+    tmp_file = token_file.with_suffix(".tmp")
+    tmp_file.write_text(token, encoding="utf-8")
+    with contextlib.suppress(OSError):
+        tmp_file.chmod(0o600)
+    tmp_file.replace(token_file)
     return token
 
 
@@ -144,12 +172,17 @@ def create_session_cookie(settings: Settings | None = None, ttl_seconds: int = 8
     return f"{payload}:{sig}"
 
 
+_COOKIE_PARTS = 3
+_WINDOW_SECONDS = 60.0
+_MIN_PRINTABLE_ORD = 32
+
+
 def verify_session_cookie(cookie_val: str | None, settings: Settings | None = None) -> bool:
     """Verify HMAC signature and expiry of an admin session cookie."""
     if not cookie_val:
         return False
     parts = cookie_val.split(":")
-    if len(parts) != 3:
+    if len(parts) != _COOKIE_PARTS:
         return False
     expires_str, nonce, sig = parts
     try:
@@ -175,7 +208,7 @@ class LoginRateLimiter:
             return
         now = time.monotonic()
         dq = self._failures[client_key]
-        while dq and (now - dq[0]) > 60.0:
+        while dq and (now - dq[0]) > _WINDOW_SECONDS:
             dq.popleft()
         if len(dq) >= max_failures:
             raise HTTPException(
@@ -197,19 +230,65 @@ class LoginRateLimiter:
 login_rate_limiter = LoginRateLimiter()
 
 
+def _default_port_for_scheme(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
+def _parse_host_header(host_header: str, default_scheme: str) -> tuple[str, int]:
+    """Parse HTTP Host header (supporting IPv6 literals and optional :port)."""
+    raw = host_header.strip().lower()
+    if not raw:
+        return "", _default_port_for_scheme(default_scheme)
+    parsed = urlparse(f"{default_scheme}://{raw}")
+    hostname = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else _default_port_for_scheme(default_scheme)
+    return hostname, port
+
+
 def _check_csrf_origin(request: Request) -> None:
-    """Reject state-changing cookie-authenticated requests whose Origin mismatches Host."""
+    """Enforce strict same-origin validation (scheme, host, port) for cookie-auth mutations.
+
+    Compatibility policy:
+    - Safe read-only methods (GET, HEAD, OPTIONS) are exempt.
+    - Non-browser API clients authenticating with `Authorization: Bearer <token>` or
+      `X-Admin-Token` bypass cookie CSRF checks in `require_admin()`.
+    - Cookie-authenticated state-changing requests (POST, PUT, PATCH, DELETE) MUST include
+      a valid `Origin` header whose (scheme, hostname, port) exactly matches the request target.
+    """
     if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
         return
+
     origin = request.headers.get("origin")
-    if not origin:
-        return
-    origin_host = (urlparse(origin).hostname or "").lower()
-    req_host = (request.headers.get("host", "").split(":")[0] or "").lower()
-    if req_host == "testserver" and origin_host in ("testserver", "localhost", "127.0.0.1"):
-        return
-    if origin_host and req_host and origin_host != req_host:
-        raise HTTPException(status_code=403, detail="Cross-origin state-changing request rejected")
+    if not origin or origin.strip().lower() == "null":
+        raise HTTPException(
+            status_code=403,
+            detail="Missing or null Origin header for cookie-authenticated state-changing request",
+        )
+
+    parsed_origin = urlparse(origin.strip())
+    origin_scheme = parsed_origin.scheme.lower()
+    origin_host = (parsed_origin.hostname or "").lower()
+    if origin_scheme not in ("http", "https") or not origin_host:
+        raise HTTPException(status_code=403, detail="Invalid Origin header")
+    origin_port = parsed_origin.port if parsed_origin.port is not None else _default_port_for_scheme(origin_scheme)
+
+    req_scheme = request.url.scheme.lower() or "http"
+    host_header = request.headers.get("host", "")
+    if host_header:
+        req_host, req_port = _parse_host_header(host_header, req_scheme)
+    else:
+        req_host = (request.url.hostname or "").lower()
+        req_port = request.url.port if request.url.port is not None else _default_port_for_scheme(req_scheme)
+
+    if (origin_scheme, origin_host, origin_port) != (req_scheme, req_host, req_port):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Cross-origin state-changing request rejected "
+                f"(origin={origin_scheme}://{origin_host}:{origin_port}, "
+                f"target={req_scheme}://{req_host}:{req_port})"
+            ),
+        )
 
 
 async def require_admin(request: Request) -> None:
@@ -226,6 +305,7 @@ async def require_admin(request: Request) -> None:
     header_token = request.headers.get("x-admin-token")
     session_cookie = request.cookies.get("tg_admin_session")
 
+    # Bearer / header-token clients are immune to ambient cookie CSRF
     if verify_admin_token(bearer_token, settings) or verify_admin_token(header_token, settings):
         return
 
@@ -240,21 +320,65 @@ async def require_admin(request: Request) -> None:
     )
 
 
-def _check_ip_safety(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, host_label: str, allow_private: bool) -> None:
+def _check_ip_safety(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    host_label: str,
+    allow_private: bool,
+) -> None:
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         raise ValueError(f"Blocked provider IP address: {host_label}")
     if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
         raise ValueError("Private/loopback provider URLs are disabled by security policy")
 
 
-def validate_provider_url(url: str, allow_private: bool | None = None) -> str:
-    """Validate provider base URL scheme, userinfo, literal IPs, and DNS-resolved targets."""
+def resolve_and_validate_host(
+    host: str,
+    port: int | None = None,
+    allow_private: bool | None = None,
+) -> list[str]:
+    """Resolve host to all IPv4/IPv6 targets and reject if any answer is unsafe or DNS fails."""
     settings = get_settings()
     if allow_private is None:
         allow_private = settings.security.allow_private_network_providers
 
+    clean_host = host.strip().lower()
+    if clean_host in ("0.0.0.0", "169.254.169.254", "metadata.google.internal"):
+        raise ValueError(f"Blocked provider host: {clean_host}")
+
+    try:
+        ip = ipaddress.ip_address(clean_host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        _check_ip_safety(ip, clean_host, allow_private)
+        return [str(ip)]
+
+    if not allow_private and (clean_host == "localhost" or clean_host.endswith((".local", ".internal"))):
+        raise ValueError("Localhost/private provider URLs are disabled by security policy")
+
+    try:
+        infos = socket.getaddrinfo(clean_host, port or 443, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"Failed to resolve provider hostname '{clean_host}': {exc}") from exc
+
+    resolved_ips: list[str] = []
+    for info in infos:
+        addr_str = info[4][0].split("%")[0]
+        resolved_ip = ipaddress.ip_address(addr_str)
+        _check_ip_safety(resolved_ip, f"{clean_host} ({addr_str})", allow_private)
+        if addr_str not in resolved_ips:
+            resolved_ips.append(addr_str)
+
+    if not resolved_ips:
+        raise ValueError(f"No valid IP addresses resolved for provider hostname '{clean_host}'")
+    return resolved_ips
+
+
+def validate_provider_url(url: str, allow_private: bool | None = None) -> str:
+    """Validate provider base URL scheme, userinfo, literal IPs, and DNS-resolved targets."""
     cleaned = url.strip()
-    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if any(ch.isspace() or ord(ch) < _MIN_PRINTABLE_ORD for ch in cleaned):
         raise ValueError("Provider base_url contains invalid whitespace or control characters")
 
     parsed = urlparse(cleaned)
@@ -265,28 +389,8 @@ def validate_provider_url(url: str, allow_private: bool | None = None) -> str:
     if not parsed.hostname:
         raise ValueError("Provider base_url must include a valid hostname")
 
-    host = parsed.hostname.strip().lower()
-    if host in ("0.0.0.0", "169.254.169.254", "metadata.google.internal"):
-        raise ValueError(f"Blocked provider host: {host}")
-
-    try:
-        ip = ipaddress.ip_address(host)
-        _check_ip_safety(ip, host, allow_private)
-    except ValueError as exc:
-        if "Blocked" in str(exc) or "disabled by security policy" in str(exc):
-            raise
-        if not allow_private and (host == "localhost" or host.endswith(".local") or host.endswith(".internal")):
-            raise ValueError("Localhost/private provider URLs are disabled by security policy")
-        # Also validate DNS-resolved addresses when resolvable to mitigate DNS-rebinding SSRF
-        try:
-            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-            for info in infos:
-                addr_str = info[4][0].split("%")[0]
-                resolved_ip = ipaddress.ip_address(addr_str)
-                _check_ip_safety(resolved_ip, f"{host} ({addr_str})", allow_private)
-        except socket.gaierror:
-            pass
-
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    resolve_and_validate_host(parsed.hostname, port=port, allow_private=allow_private)
     return cleaned.rstrip("/")
 
 
@@ -303,7 +407,6 @@ def redact_secret_text(text: str) -> str:
     """Mask common token/key substrings inside free-form error or log strings."""
     if not text:
         return text
-    import re
 
     patterns = [
         (r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", "Bearer ***REDACTED***"),

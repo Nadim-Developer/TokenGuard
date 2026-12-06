@@ -7,11 +7,11 @@ import os
 # Disable SQLAlchemy C extensions (blocked by AppLocker on this system)
 os.environ.setdefault("SQLALCHEMY_USE_CEXT", "0")
 
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from pathlib import Path
 import sqlite3
-from typing import AsyncGenerator
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
@@ -20,7 +20,6 @@ from sqlalchemy.pool import NullPool
 
 from tokenguard.config.settings import get_settings
 from tokenguard.storage.models import Base
-
 
 _engine: AsyncEngine | None = None
 _session_factory: sessionmaker | None = None
@@ -43,6 +42,7 @@ def get_engine() -> AsyncEngine:
             engine_kwargs["max_overflow"] = settings.database.max_overflow
         _engine = create_async_engine(settings.database.url, **engine_kwargs)
         if is_sqlite:
+
             @event.listens_for(_engine.sync_engine, "connect")
             def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
                 cursor = dbapi_connection.cursor()
@@ -50,6 +50,7 @@ def get_engine() -> AsyncEngine:
                 cursor.execute("PRAGMA foreign_keys=ON;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.close()
+
     return _engine
 
 
@@ -122,7 +123,7 @@ async def backup_database(backup_dir: Path | None = None) -> Path:
     src_path = Path(raw_path).expanduser().resolve()
     target_dir = (backup_dir or (settings.storage.data_dir / "backups")).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     dest_path = target_dir / f"tokenguard-backup-{ts}.db"
 
     def _run_backup() -> None:
@@ -142,8 +143,9 @@ async def backup_database(backup_dir: Path | None = None) -> Path:
 
 async def run_migrations() -> None:
     """Run Alembic migrations programmatically."""
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     settings = get_settings()
     alembic_cfg = Config()

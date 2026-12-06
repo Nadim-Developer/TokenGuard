@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import contextlib
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -42,7 +43,7 @@ class HITLManager:
         res = await session.execute(
             select(ProtectionEvent).where(ProtectionEvent.resolved == False)  # noqa: E712
         )
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expired_count = 0
         for event in res.scalars().all():
             if self._is_expired(event, now, ttl_seconds):
@@ -96,7 +97,7 @@ class HITLManager:
                 f"Event '{event_id}' belongs to session '{event.session_tag}', not '{expected_session_tag}'"
             )
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if self._is_expired(event, now, ttl_seconds):
             self._mark_expired(event, now)
             await session.flush()
@@ -128,9 +129,7 @@ class HITLManager:
             if event.signal_type == "emergency_stop":
                 await protection_engine.set_emergency_stop(session, False)
             if event.session_tag:
-                res = await session.execute(
-                    select(AgentSession).where(AgentSession.session_tag == event.session_tag)
-                )
+                res = await session.execute(select(AgentSession).where(AgentSession.session_tag == event.session_tag))
                 agent_sess = res.scalar_one_or_none()
                 if agent_sess:
                     agent_sess.budget_exceeded = False
@@ -158,18 +157,16 @@ class HITLManager:
         details = event.details or {}
         explicit_exp = details.get("expires_at")
         if isinstance(explicit_exp, str):
-            try:
+            with contextlib.suppress(ValueError):
                 exp_dt = datetime.fromisoformat(explicit_exp)
                 if exp_dt.tzinfo is None:
-                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
                 return now > exp_dt
-            except ValueError:
-                pass
         if ttl_seconds <= 0 or event.created_at is None:
             return False
         created = event.created_at
         if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
+            created = created.replace(tzinfo=UTC)
         return (now - created).total_seconds() > ttl_seconds
 
     @staticmethod

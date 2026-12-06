@@ -5,13 +5,20 @@ from __future__ import annotations
 import asyncio
 import time
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
-from typing import Any, AsyncIterator
+from typing import Any
 
+import httpcore
 import httpx
 
 from tokenguard.config.settings import get_settings
-from tokenguard.core.security import get_vault, redact_secret_text, validate_provider_url
+from tokenguard.core.security import (
+    get_vault,
+    redact_secret_text,
+    resolve_and_validate_host,
+    validate_provider_url,
+)
 from tokenguard.storage.models import Model, Provider
 
 
@@ -88,6 +95,71 @@ class ProviderCircuitBreaker:
 circuit_breaker = ProviderCircuitBreaker()
 
 
+class SafeNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Connection-time SSRF & DNS-rebinding guard preserving TLS hostname verification."""
+
+    def __init__(self, allow_private: bool, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._allow_private = allow_private
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        try:
+            validated_ips = resolve_and_validate_host(host, port=port, allow_private=self._allow_private)
+        except ValueError as exc:
+            raise httpcore.ConnectError(str(exc)) from exc
+
+        last_exc: Exception | None = None
+        for ip_addr in validated_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    ip_addr,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        raise httpcore.ConnectError(str(last_exc or f"Failed connecting to validated host {host}"))
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Unix sockets are blocked for provider connections")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class SafeHTTPTransport(httpx.AsyncHTTPTransport):
+    """HTTPX AsyncHTTPTransport wired with SafeNetworkBackend to prevent DNS rebinding."""
+
+    def __init__(self, allow_private: bool, limits: httpx.Limits) -> None:
+        super().__init__(limits=limits, trust_env=False)
+        ssl_ctx = httpx.create_ssl_context(verify=True, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_ctx,
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            network_backend=SafeNetworkBackend(allow_private=allow_private),
+        )
+
+
+_HTTP_OK = 200
+_HTTP_SERVER_ERROR = 500
+
+
 class ProviderAdapter(ABC):
     """Abstract base class for provider adapters."""
 
@@ -143,10 +215,15 @@ class ProviderAdapter(ABC):
             timeout = httpx.Timeout(effective_timeout)
             limits = httpx.Limits(max_connections=10, max_keepalive_connections=5)
             target_url = validate_provider_url(self.provider.base_url or self.default_base_url)
+            transport = SafeHTTPTransport(
+                allow_private=settings.security.allow_private_network_providers,
+                limits=limits,
+            )
             self._client = httpx.AsyncClient(
                 base_url=target_url,
                 timeout=timeout,
-                limits=limits,
+                transport=transport,
+                trust_env=False,
                 follow_redirects=False,
                 headers=self._get_default_headers(),
             )
@@ -167,12 +244,13 @@ class ProviderAdapter(ABC):
         try:
             client = await self.get_client()
             response = await client.get(self.get_models_endpoint())
-            if response.status_code == 200:
+        except Exception as e:
+            return False, redact_secret_text(str(e))
+        else:
+            if response.status_code == _HTTP_OK:
                 circuit_breaker.record_success(self.provider.id)
                 return True, None
             return False, f"HTTP {response.status_code}"
-        except Exception as e:
-            return False, redact_secret_text(str(e))
 
     async def forward_request(self, request: ProviderRequest) -> ProviderResponse:
         """Forward request to provider with bounded retries and circuit breaker."""
@@ -197,7 +275,7 @@ class ProviderAdapter(ABC):
                         await response.aclose()
                         await asyncio.sleep(min(2.0, 0.25 * (backoff**attempt)))
                         continue
-                    if response.status_code >= 500:
+                    if response.status_code >= _HTTP_SERVER_ERROR:
                         circuit_breaker.record_failure(self.provider.id)
                     else:
                         circuit_breaker.record_success(self.provider.id)
@@ -214,14 +292,13 @@ class ProviderAdapter(ABC):
                 if response.status_code in retry_statuses and attempt < max_retries:
                     await asyncio.sleep(min(2.0, 0.25 * (backoff**attempt)))
                     continue
-                if response.status_code >= 500:
+                if response.status_code >= _HTTP_SERVER_ERROR:
                     circuit_breaker.record_failure(self.provider.id)
                 else:
                     circuit_breaker.record_success(self.provider.id)
                 parsed = self.parse_response(response)
                 parsed.headers = self._sanitize_response_headers(parsed.headers)
                 parsed.upstream_latency_ms = upstream_ms
-                return parsed
             except httpx.TransportError as exc:
                 last_exc = exc
                 circuit_breaker.record_failure(self.provider.id)
@@ -229,6 +306,8 @@ class ProviderAdapter(ABC):
                     await asyncio.sleep(min(2.0, 0.25 * (backoff**attempt)))
                     continue
                 raise RuntimeError(redact_secret_text(str(exc))) from exc
+            else:
+                return parsed
 
         if last_exc:
             raise RuntimeError(redact_secret_text(str(last_exc))) from last_exc
@@ -244,7 +323,18 @@ class ProviderAdapter(ABC):
     @staticmethod
     def _sanitize_response_headers(headers: dict[str, str]) -> dict[str, str]:
         """Strip hop-by-hop headers before returning upstream responses."""
-        hop_by_hop = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length", "content-encoding"}
+        hop_by_hop = {
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailers",
+            "transfer-encoding",
+            "upgrade",
+            "content-length",
+            "content-encoding",
+        }
         return {k: v for k, v in headers.items() if k.lower() not in hop_by_hop}
 
 

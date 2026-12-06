@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextvars
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -14,7 +14,7 @@ class RequestContext:
     """Request processing context passed through the pipeline."""
 
     correlation_id: str
-    started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     session_tag: str | None = None
     agent_tag: str | None = None
     client_ip: str | None = None

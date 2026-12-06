@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.2] - 2026-12-06 (Final Security & Reliability Hardening)
+
+### Security & Data Integrity
+- Strengthened `_check_csrf_origin()` in `src/tokenguard/core/security.py` to validate complete `(scheme, hostname, port)` tuples, reject missing/`"null"`/malformed `Origin` headers for cookie-authenticated state-changing requests, and preserve Bearer/`X-Admin-Token` integrations.
+- Prevented TOCTOU DNS-rebinding SSRF by validating all IPv4/IPv6 DNS answers strictly (`resolve_and_validate_host()`, fail-closed on DNS failure) and adding connection-time IP verification via `SafeNetworkBackend` / `SafeHTTPTransport` in `src/tokenguard/providers/base.py` with TLS SNI hostname verification preserved (`verify=True`, `trust_env=False`, `follow_redirects=False`).
+- Fixed `SecretVault._read_store()` in `src/tokenguard/core/security.py` to raise `SecretVaultError` instead of returning `{}` on wrong master keys or corrupt ciphertext, preventing silent vault overwrites; added atomic temp-file writes (`flush` + `os.fsync` + `chmod(0o600)` + `Path.replace`) and HTTP `500` error handling in `api/router.py` and `proxy/router.py`.
+
+### Testing, CI & Tooling
+- Added focused regression tests in `tests/unit/test_hardening_2.py` covering strict CSRF, DNS-rebinding/IPv4/IPv6/local TCP server transport, `SecretVault` integrity & interrupted writes, SSE cancellation/disconnect accounting, and 15-way concurrent SQLite writes.
+- Updated `pyproject.toml` (`[tool.ruff.lint]`, `[tool.mypy]`) and `.github/workflows/ci.yml` to enforce `pytest`, `ruff check`, `ruff format --check`, and `mypy` across `ubuntu-latest`/`windows-latest` and Python `3.11`–`3.14`.
+
 ## [0.1.1] - 2026-12-06 (Audit & Stabilization)
 
 ### Security

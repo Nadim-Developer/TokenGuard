@@ -1,16 +1,14 @@
-"""Tests for SSRF DNS/userinfo, CORS, login rate limit, proxy rate limit, capability routing, aggressive optimization, cache eviction, protection budgets/duration, and HITL guards."""
+"""Tests for SSRF, CORS, rate limits, routing, optimization, cache, protection, and HITL."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import socket
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,7 +21,6 @@ from tokenguard.optimization.engine import optimization_engine
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import ProviderRequest
 from tokenguard.providers.openai_compatible import AnthropicAdapter
-from tokenguard.proxy.middleware import RateLimitMiddleware
 from tokenguard.routing.engine import routing_engine
 from tokenguard.storage.database import backup_database, close_database, get_session, init_database
 from tokenguard.storage.models import (
@@ -38,9 +35,7 @@ from tokenguard.storage.models import (
 )
 
 
-def test_validate_provider_url_blocks_userinfo_and_dns_private(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_validate_provider_url_blocks_userinfo_and_dns_private(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TG_STORAGE_DATA_DIR", str(tmp_path))
     reset_settings()
 
@@ -133,9 +128,7 @@ def test_optimization_preserves_json_and_dedups_in_aggressive_mode(monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_proxy_rate_limit_and_login_brute_force(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_proxy_rate_limit_and_login_brute_force(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_file = tmp_path / "rl.db"
     monkeypatch.setenv("TG_DB_URL", f"sqlite+aiosqlite:///{db_file.as_posix()}")
     monkeypatch.setenv("TG_STORAGE_DATA_DIR", str(tmp_path / "data"))
@@ -292,7 +285,7 @@ async def test_capability_routing_cache_eviction_hitl_and_backup(
         assert p_dec.allowed is False
         assert p_dec.signal_type == "max_requests"
 
-        # HITL duplicate approval -> HITLConflictError, ownership mismatch -> HITLOwnershipError, expired -> HITLExpiredError
+        # HITL duplicate approval -> HITLConflictError, ownership -> HITLOwnershipError, expired -> HITLExpiredError
         ev_id = p_dec.event_id
         with pytest.raises(HITLOwnershipError):
             await hitl_manager.resolve_event(session, ev_id, "approved", expected_session_tag="other-sess")
@@ -311,7 +304,7 @@ async def test_capability_routing_cache_eviction_hitl_and_backup(
             action=ProtectionAction.PAUSE,
             reason="old",
             details={},
-            created_at=datetime.now(timezone.utc) - timedelta(hours=2),
+            created_at=datetime.now(UTC) - timedelta(hours=2),
         )
         session.add(old_ev)
         await session.flush()
@@ -338,6 +331,7 @@ def test_alembic_upgrade_head_on_fresh_sqlite(tmp_path: Path) -> None:
     env["TG_STORAGE_DATA_DIR"] = str(tmp_path / "data")
     res = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
+        check=False,
         env=env,
         capture_output=True,
         text=True,

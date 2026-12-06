@@ -22,7 +22,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base, relationship
 
-
 Base = declarative_base()
 
 
@@ -161,7 +160,9 @@ class RoutingPolicy(Base):
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     name = Column(String(100), unique=True, nullable=False, index=True)
     description = Column(Text, nullable=True)
-    conditions = Column(JSON, default=dict, nullable=False, comment="Routing conditions (task_type, context_length, etc.)")
+    conditions = Column(
+        JSON, default=dict, nullable=False, comment="Routing conditions (task_type, context_length, etc.)"
+    )
     candidates = Column(JSON, default=list, nullable=False, comment="Ordered list of model/provider candidates")
     fallback_rules = Column(JSON, default=dict, nullable=False)
     enabled = Column(Boolean, default=True, nullable=False)
@@ -183,7 +184,9 @@ class RequestRecord(Base):
     # Request info
     requested_model = Column(String(200), nullable=True)
     selected_model = Column(String(200), nullable=True)
-    selected_provider_id = Column(String(36), ForeignKey("providers.id", ondelete="SET NULL"), nullable=True, index=True)
+    selected_provider_id = Column(
+        String(36), ForeignKey("providers.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     request_path = Column(String(200), nullable=False)
     request_method = Column(String(10), nullable=False)
 

@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -17,9 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.storage.models import AgentSession, ProtectionAction, ProtectionEvent, Setting
 
-
 DEFAULT_RULES_KEY = "protection_rules"
 EMERGENCY_STOP_KEY = "protection_emergency_stop"
+_WINDOW_SECONDS = 60.0
 
 
 @dataclass
@@ -53,9 +53,7 @@ class ProtectionEngine:
         if self._emergency_stop_override is not None:
             return self._emergency_stop_override
         setting = await session.get(Setting, EMERGENCY_STOP_KEY)
-        if setting and setting.value.lower() in ("1", "true", "yes"):
-            return True
-        return False
+        return bool(setting and setting.value.lower() in ("1", "true", "yes"))
 
     async def set_emergency_stop(self, session: AsyncSession, stopped: bool) -> None:
         self._emergency_stop_override = stopped
@@ -116,7 +114,7 @@ class ProtectionEngine:
         now = time.monotonic()
         bucket = session_tag or scope
         dq = self._recent_retries[bucket]
-        while dq and (now - dq[0]) > 60.0:
+        while dq and (now - dq[0]) > _WINDOW_SECONDS:
             dq.popleft()
         dq.append(now)
 
@@ -194,7 +192,7 @@ class ProtectionEngine:
         ).hexdigest()
         bucket_key = session_tag or scope
         history = self._recent_requests[bucket_key]
-        while history and (now_mono - history[0][0]) > 60.0:
+        while history and (now_mono - history[0][0]) > _WINDOW_SECONDS:
             history.popleft()
         history.append((now_mono, req_sig))
 
@@ -213,8 +211,8 @@ class ProtectionEngine:
                 if agent_session.started_at is not None:
                     started = agent_session.started_at
                     if started.tzinfo is None:
-                        started = started.replace(tzinfo=timezone.utc)
-                    session_duration_sec = max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
+                        started = started.replace(tzinfo=UTC)
+                    session_duration_sec = max(0.0, (datetime.now(UTC) - started).total_seconds())
                 session_total_requests = int(agent_session.total_requests or 0)
                 session_total_tokens = int(
                     (agent_session.total_prompt_tokens or 0) + (agent_session.total_completion_tokens or 0)
@@ -275,7 +273,7 @@ class ProtectionEngine:
             else:
                 continue
 
-            if actual >= threshold and threshold > 0:
+            if actual >= threshold > 0:
                 reason = f"Protection rule '{rule.get('name', signal)}' triggered: {signal} ({actual} >= {threshold})"
                 event = await self._record_event(
                     session=session,

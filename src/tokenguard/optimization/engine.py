@@ -43,18 +43,21 @@ def estimate_tokens(body: dict[str, Any] | None, model: str | None = None) -> in
 
     chars_per_token = 3.7 if (model or "").lower().startswith("claude") else 4.0
     word_pieces = len(re.findall(r"\w+|[^\w\s]", combined))
-    return max(1, max(word_pieces, int(len(combined) / chars_per_token)))
+    return max(1, word_pieces, int(len(combined) / chars_per_token))
 
 
 def _is_valid_json_string(text: str) -> bool:
     stripped = text.strip()
-    if not ((stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))):
+    if not (
+        (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
         return False
     try:
         json.loads(stripped)
-        return True
     except (ValueError, json.JSONDecodeError):
         return False
+    else:
+        return True
 
 
 def _normalize_whitespace(text: str) -> str:

@@ -29,9 +29,9 @@ def redact_secrets(logger: WrappedLogger, method_name: str, event_dict: EventDic
                 else:
                     result[k] = _redact(v, f"{path}.{k}")
             return result
-        elif isinstance(obj, list):
+        if isinstance(obj, list):
             return [_redact(item, f"{path}[]") for item in obj]
-        elif isinstance(obj, str):
+        if isinstance(obj, str):
             return redact_secret_text(obj)
         return obj
 

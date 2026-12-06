@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -25,7 +26,7 @@ logger = get_logger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan handler."""
     # Startup
     setup_logging()
@@ -115,9 +116,9 @@ def create_app() -> FastAPI:
         )
 
     # Include routers (specific prefixes before catch-all proxy router)
-    from tokenguard.proxy.router import router as proxy_router
-    from tokenguard.dashboard.router import router as dashboard_router
     from tokenguard.api.router import router as api_router
+    from tokenguard.dashboard.router import router as dashboard_router
+    from tokenguard.proxy.router import router as proxy_router
 
     app.include_router(dashboard_router, prefix="/dashboard")
     app.include_router(api_router, prefix="/api/v1")

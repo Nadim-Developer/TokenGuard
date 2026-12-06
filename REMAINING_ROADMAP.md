@@ -10,8 +10,8 @@ These items are intentionally deferred beyond the stabilization release to avoid
    - Optionally normalize Anthropic `/v1/messages` response JSON into OpenAI `choices[0].message` format when clients invoke `/v1/chat/completions` against an Anthropic provider.
 3. **True Live Provider Integration Tests (Opt-In)**:
    - Add an opt-in `@pytest.mark.live_provider` test suite gated on environment variables (`OPENAI_API_KEY` / local Ollama) outside standard CI.
-4. **Lint & Static Type Enforcement (`pyproject.toml`, CI)**:
-   - Align `ruff` and `mypy` rules with Python 3.14 / SQLAlchemy 1.4 stubs and add `ruff check` + `mypy` to `.github/workflows/ci.yml`.
+4. **Remote CI Verification of `mypy` & Python 3.11–3.14 Matrix (`.github/workflows/ci.yml`)**:
+   - `ruff check`, `ruff format --check`, `mypy src/`, and `pytest` are configured in `.github/workflows/ci.yml` across `ubuntu-latest` / `windows-latest` and Python `3.11`–`3.14`; `mypy src/` could not be executed locally due to Windows AppLocker blocking `fscache`, so verify first green GitHub Actions run after push.
 
 ## Medium-Term
 5. **Optional Semantic Caching**:

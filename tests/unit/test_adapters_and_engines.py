@@ -48,7 +48,7 @@ def test_openai_adapter_uses_vault_key_and_preserves_tools() -> None:
     )
     http_req = adapter.prepare_request(req)
     assert http_req.headers["authorization"] == "Bearer sk-stored-key"
-    assert "host" not in {k.lower() for k in http_req.headers.keys() if http_req.headers[k] == "127.0.0.1:8080"}
+    assert "host" not in {k.lower() for k in http_req.headers if http_req.headers[k] == "127.0.0.1:8080"}
     sent = json.loads(http_req.content.decode("utf-8"))
     assert sent["tools"][0]["function"]["name"] == "get_weather"
     assert sent["tool_choice"] == "auto"
@@ -167,7 +167,10 @@ def test_optimization_engine_opt_in_and_code_block_safe(monkeypatch: pytest.Monk
     monkeypatch.setenv("TG_PROXY_PASS_THROUGH_MODE", "true")
     reset_settings()
 
-    body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Hello\n\n\n\nWorld\n```py\nx  \n\n\ny\n```"}]}
+    body = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "Hello\n\n\n\nWorld\n```py\nx  \n\n\ny\n```"}],
+    }
     out, applied, _ = optimization_engine.optimize(body, headers={})
     assert applied is False
     assert out == body

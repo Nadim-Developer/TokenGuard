@@ -1,11 +1,13 @@
-"""TokenGuard OpenAI-compatible proxy router wired to security, protection, routing, optimization, cache, and analytics."""
+"""OpenAI-compatible proxy router wired to security, protection, routing, optimization, cache, and analytics."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
-from datetime import datetime, timezone
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -18,7 +20,7 @@ from tokenguard.analytics.engine import analytics_engine
 from tokenguard.cache.engine import cache_engine
 from tokenguard.core.context import get_request_context
 from tokenguard.core.logging import get_logger
-from tokenguard.core.security import hash_auth_scope, redact_secret_text
+from tokenguard.core.security import SecretVaultError, hash_auth_scope, redact_secret_text
 from tokenguard.optimization.engine import estimate_tokens, optimization_engine
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import ProviderRequest, adapter_registry
@@ -36,6 +38,9 @@ from tokenguard.storage.models import (
 logger = get_logger(__name__)
 
 router = APIRouter()
+_HTTP_OK = 200
+_HTTP_BAD_REQUEST = 400
+_HTTP_SERVER_ERROR = 500
 
 
 class ChatCompletionRequest(BaseModel):
@@ -137,9 +142,12 @@ class _SSEUsageAccumulator:
                     in_tok = msg["usage"].get("input_tokens")
                     if in_tok is not None:
                         self.prompt_tokens = int(in_tok)
-            elif payload.get("type") == "message_delta":
-                if isinstance(usage, dict) and usage.get("output_tokens") is not None:
-                    self.completion_tokens = int(usage["output_tokens"])
+            elif (
+                payload.get("type") == "message_delta"
+                and isinstance(usage, dict)
+                and usage.get("output_tokens") is not None
+            ):
+                self.completion_tokens = int(usage["output_tokens"])
 
             # Accumulate streamed delta text for fallback estimation
             choices = payload.get("choices")
@@ -216,7 +224,11 @@ async def proxy_request(
     await session.flush()
 
     # Deterministic local model catalog handler (zero-LLM)
-    if request.method == "GET" and full_path.rstrip("/") == "/v1/models" and headers_lower.get("x-tokenguard-local-catalog") == "true":
+    if (
+        request.method == "GET"
+        and full_path.rstrip("/") == "/v1/models"
+        and headers_lower.get("x-tokenguard-local-catalog") == "true"
+    ):
         models_res = await session.execute(select(Model).where(Model.enabled == True))  # noqa: E712
         catalog = [
             {
@@ -228,7 +240,7 @@ async def proxy_request(
             for m in models_res.scalars().all()
         ]
         request_record.status = RequestStatus.DETERMINISTIC
-        request_record.completed_at = datetime.now(timezone.utc)
+        request_record.completed_at = datetime.now(UTC)
         request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
         await session.commit()
         return Response(
@@ -266,7 +278,7 @@ async def proxy_request(
             request_record.status = RequestStatus.PAUSED if is_pause else RequestStatus.BLOCKED
             request_record.error_code = "PROTECTION_TRIGGERED"
             request_record.error_message = protection.reason
-            request_record.completed_at = datetime.now(timezone.utc)
+            request_record.completed_at = datetime.now(UTC)
             request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
             await session.commit()
             return Response(
@@ -308,7 +320,7 @@ async def proxy_request(
         if cached_payload is not None:
             request_record.status = RequestStatus.CACHED
             request_record.cache_status = CacheStatus.HIT
-            request_record.completed_at = datetime.now(timezone.utc)
+            request_record.completed_at = datetime.now(UTC)
             request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
             cached_tokens = cached_payload.get("token_count") or est_tokens
             request_record.cached_tokens = cached_tokens
@@ -333,7 +345,9 @@ async def proxy_request(
             )
         request_record.cache_status = CacheStatus.MISS
     else:
-        request_record.cache_status = CacheStatus.BYPASS if opt_body and opt_body.get("stream") else CacheStatus.INELIGIBLE
+        request_record.cache_status = (
+            CacheStatus.BYPASS if opt_body and opt_body.get("stream") else CacheStatus.INELIGIBLE
+        )
 
     # 4. Intelligent Routing & Candidate Selection
     request_record.status = RequestStatus.ROUTING
@@ -349,7 +363,7 @@ async def proxy_request(
         request_record.routing_decision = RoutingDecision.ERROR
         request_record.error_code = "NO_PROVIDER"
         request_record.error_message = "No available provider configured"
-        request_record.completed_at = datetime.now(timezone.utc)
+        request_record.completed_at = datetime.now(UTC)
         request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
         await session.commit()
         return Response(
@@ -362,7 +376,12 @@ async def proxy_request(
     last_error: str | None = None
     last_error_code: str = "UPSTREAM_ERROR"
     for idx, (provider, selected_model) in enumerate(candidates):
-        adapter = adapter_registry.create_adapter(provider)
+        try:
+            adapter = adapter_registry.create_adapter(provider)
+        except SecretVaultError as exc:
+            last_error_code = "SECRET_VAULT_ERROR"
+            last_error = str(exc)
+            continue
         if not adapter:
             last_error_code = "ADAPTER_NOT_FOUND"
             last_error = f"No adapter for provider type: {provider.type}"
@@ -392,7 +411,7 @@ async def proxy_request(
 
             # Streaming path: fall back on 5xx if another candidate exists, otherwise stream cleanly
             if provider_response.stream is not None:
-                if provider_response.status_code >= 500 and idx + 1 < len(candidates):
+                if provider_response.status_code >= _HTTP_SERVER_ERROR and idx + 1 < len(candidates):
                     if hasattr(provider_response.stream, "aclose"):
                         await provider_response.stream.aclose()
                     await adapter.close()
@@ -419,7 +438,7 @@ async def proxy_request(
                     sel_model=stream_model,
                     sess_tag=stream_session_tag,
                     est_in=stream_est_in,
-                ):
+                ) -> AsyncIterator[bytes]:
                     acc = _SSEUsageAccumulator()
                     stream_failed = False
                     disconnected = False
@@ -438,13 +457,11 @@ async def proxy_request(
                         stream_failed = True
                         stream_error = redact_secret_text(str(exc))
                         err_event = json.dumps({"error": {"message": stream_error, "type": "stream_error"}})
-                        yield f"data: {err_event}\n\n".encode("utf-8")
+                        yield f"data: {err_event}\n\n".encode()
                     finally:
                         if hasattr(resp_stream, "aclose"):
-                            try:
+                            with contextlib.suppress(Exception):
                                 await resp_stream.aclose()
-                            except Exception:
-                                pass
                         await bound_adapter.close()
 
                         observed = acc.prompt_tokens is not None or acc.completion_tokens is not None
@@ -465,7 +482,7 @@ async def proxy_request(
                         async with get_session() as finish_sess:
                             rec = await finish_sess.get(RequestRecord, rec_id)
                             if rec is not None:
-                                rec.completed_at = datetime.now(timezone.utc)
+                                rec.completed_at = datetime.now(UTC)
                                 rec.latency_ms = int((time.perf_counter() - req_start) * 1000)
                                 rec.prompt_tokens = p_tok
                                 rec.completion_tokens = c_tok
@@ -511,19 +528,19 @@ async def proxy_request(
             await adapter.close()
 
             # Fallback to next candidate on 5xx if multiple candidates exist
-            if provider_response.status_code >= 500 and idx + 1 < len(candidates):
+            if provider_response.status_code >= _HTTP_SERVER_ERROR and idx + 1 < len(candidates):
                 last_error_code = f"HTTP_{provider_response.status_code}"
                 last_error = f"Upstream HTTP {provider_response.status_code}"
                 continue
 
             request_record.upstream_latency_ms = provider_response.upstream_latency_ms
             request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
-            request_record.completed_at = datetime.now(timezone.utc)
+            request_record.completed_at = datetime.now(UTC)
 
             p_tokens = provider_response.prompt_tokens
             c_tokens = provider_response.completion_tokens
             t_tokens = provider_response.total_tokens
-            if p_tokens is None and c_tokens is None and provider_response.status_code < 400:
+            if p_tokens is None and c_tokens is None and provider_response.status_code < _HTTP_BAD_REQUEST:
                 p_tokens = est_tokens
                 c_tokens = 0
                 t_tokens = est_tokens
@@ -533,7 +550,7 @@ async def proxy_request(
             request_record.total_tokens = t_tokens
             request_record.cached_tokens = provider_response.cached_tokens
 
-            if provider_response.status_code < 400:
+            if provider_response.status_code < _HTTP_BAD_REQUEST:
                 request_record.status = RequestStatus.COMPLETED
                 observed_cost = None
                 if isinstance(provider_response.body, dict) and isinstance(provider_response.body.get("usage"), dict):
@@ -556,7 +573,7 @@ async def proxy_request(
                     "usage_quality": usage_quality,
                     "provider_reported_cost": observed_cost is not None,
                 }
-                if cacheable and provider_response.status_code == 200 and provider_response.body is not None:
+                if cacheable and provider_response.status_code == _HTTP_OK and provider_response.body is not None:
                     key_hash = await cache_engine.store(
                         session=session,
                         scope=auth_scope,
@@ -610,7 +627,7 @@ async def proxy_request(
     request_record.status = RequestStatus.FAILED
     request_record.error_code = last_error_code
     request_record.error_message = last_error or "All upstream provider candidates failed"
-    request_record.completed_at = datetime.now(timezone.utc)
+    request_record.completed_at = datetime.now(UTC)
     request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
     await session.commit()
     return Response(

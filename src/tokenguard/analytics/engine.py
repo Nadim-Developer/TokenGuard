@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.storage.models import AgentSession, Model, UsageEstimate
-
 
 # Fallback per-1M token USD pricing (input, output) when DB Model.pricing is unset
 DEFAULT_MODEL_PRICING: dict[str, tuple[Decimal, Decimal]] = {
@@ -59,7 +58,7 @@ class AnalyticsEngine:
                 output_price_per_million=output_price,
                 estimated_cost_usd=total_cost,
                 pricing_source=source,
-                pricing_date=datetime.now(timezone.utc),
+                pricing_date=datetime.now(UTC),
                 estimate_quality=quality,
             )
         )
@@ -85,7 +84,9 @@ class AnalyticsEngine:
             if cache_hit:
                 agent_sess.cache_hits = (agent_sess.cache_hits or 0) + 1
             else:
-                agent_sess.total_estimated_cost_usd = Decimal(str(agent_sess.total_estimated_cost_usd or 0)) + total_cost
+                agent_sess.total_estimated_cost_usd = (
+                    Decimal(str(agent_sess.total_estimated_cost_usd or 0)) + total_cost
+                )
 
         await session.flush()
         return total_cost

@@ -7,7 +7,7 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -24,6 +24,7 @@ from tokenguard.cache.engine import cache_engine
 from tokenguard.config.settings import _is_loopback_host, get_settings
 from tokenguard.core.logging import get_logger
 from tokenguard.core.security import (
+    SecretVaultError,
     create_session_cookie,
     get_vault,
     login_rate_limiter,
@@ -329,7 +330,10 @@ async def create_provider(
     auth_ref = None
     if data.api_key and data.api_key.strip():
         auth_ref = f"prov:{provider_id}"
-        get_vault().store_secret(auth_ref, data.api_key.strip())
+        try:
+            get_vault().store_secret(auth_ref, data.api_key.strip())
+        except SecretVaultError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     provider = Provider(
         id=provider_id,
@@ -383,7 +387,10 @@ async def update_provider(
 
     if api_key is not None and api_key.strip():
         auth_ref = provider.auth_ref or f"prov:{provider.id}"
-        get_vault().store_secret(auth_ref, api_key.strip())
+        try:
+            get_vault().store_secret(auth_ref, api_key.strip())
+        except SecretVaultError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         provider.auth_ref = auth_ref
 
     for key, value in update_data.items():
@@ -403,7 +410,10 @@ async def delete_provider(
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
     if provider.auth_ref:
-        get_vault().delete_secret(provider.auth_ref)
+        try:
+            get_vault().delete_secret(provider.auth_ref)
+        except SecretVaultError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
     await session.delete(provider)
     await session.commit()
 
@@ -417,7 +427,10 @@ async def test_provider(
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    adapter = adapter_registry.create_adapter(provider)
+    try:
+        adapter = adapter_registry.create_adapter(provider)
+    except SecretVaultError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     if not adapter:
         raise HTTPException(status_code=400, detail=f"No adapter for provider type: {provider.type}")
 
@@ -432,7 +445,7 @@ async def test_provider(
         else:
             provider.status = ProviderStatus.ERROR
             provider.last_error = redact_secret_text(error or "Health check failed")
-        provider.last_tested_at = datetime.now(timezone.utc)
+        provider.last_tested_at = datetime.now(UTC)
         await session.commit()
         return {"healthy": healthy, "error": provider.last_error}
     finally:
@@ -649,7 +662,7 @@ async def get_analytics_summary(
     hours: int = Query(24, ge=1, le=168),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    since = datetime.now(UTC) - timedelta(hours=hours)
 
     total_requests = (
         await session.execute(select(func.count(RequestRecord.id)).where(RequestRecord.started_at >= since))
@@ -689,9 +702,7 @@ async def get_analytics_summary(
     ).scalar() or 0
 
     protection_events = (
-        await session.execute(
-            select(func.count(ProtectionEvent.id)).where(ProtectionEvent.created_at >= since)
-        )
+        await session.execute(select(func.count(ProtectionEvent.id)).where(ProtectionEvent.created_at >= since))
     ).scalar() or 0
 
     provider_result = await session.execute(
@@ -740,15 +751,10 @@ async def get_analytics_summary(
         .where(RequestRecord.started_at >= since)
         .group_by(RequestRecord.status)
     )
-    status_counts = {
-        (st.value if hasattr(st, "value") else str(st)): cnt
-        for st, cnt in status_rows
-    }
+    status_counts = {(st.value if hasattr(st, "value") else str(st)): cnt for st, cnt in status_rows}
 
     hourly_rows = await session.execute(
-        select(RequestRecord.started_at)
-        .where(RequestRecord.started_at >= since)
-        .order_by(RequestRecord.started_at)
+        select(RequestRecord.started_at).where(RequestRecord.started_at >= since).order_by(RequestRecord.started_at)
     )
     hourly_buckets: dict[str, int] = {}
     for (ts,) in hourly_rows:
@@ -835,7 +841,7 @@ async def list_protection_events(
     resolved: bool | None = Query(None),
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    since = datetime.now(UTC) - timedelta(hours=hours)
     query = select(ProtectionEvent).where(ProtectionEvent.created_at >= since)
     if resolved is not None:
         query = query.where(ProtectionEvent.resolved == resolved)
@@ -963,9 +969,7 @@ async def set_session_budget(
             total_estimated_cost_usd=Decimal("0.000000"),
         )
         session.add(agent_sess)
-    agent_sess.budget_limit_usd = (
-        Decimal(str(data.budget_limit_usd)) if data.budget_limit_usd is not None else None
-    )
+    agent_sess.budget_limit_usd = Decimal(str(data.budget_limit_usd)) if data.budget_limit_usd is not None else None
     agent_sess.budget_exceeded = False
     await session.commit()
     return {
@@ -999,7 +1003,9 @@ async def list_cache_entries(
             "model_id": e.model_id,
             "hit_count": e.hit_count,
             "token_count": e.token_count,
-            "estimated_cost_saved_usd": float(e.estimated_cost_saved_usd) if e.estimated_cost_saved_usd is not None else None,
+            "estimated_cost_saved_usd": float(e.estimated_cost_saved_usd)
+            if e.estimated_cost_saved_usd is not None
+            else None,
             "created_at": e.created_at.isoformat(),
             "expires_at": e.expires_at.isoformat() if e.expires_at else None,
         }
@@ -1095,10 +1101,7 @@ async def get_providers_health(session: AsyncSession = Depends(get_db)) -> list[
 @admin_router.get("/settings")
 async def get_settings_api(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     result = await session.execute(select(Setting))
-    return {
-        s.key: ("***REDACTED***" if s.is_secret else s.value)
-        for s in result.scalars().all()
-    }
+    return {s.key: ("***REDACTED***" if s.is_secret else s.value) for s in result.scalars().all()}
 
 
 @admin_router.get("/settings/{key}")
@@ -1137,23 +1140,28 @@ async def set_setting(
         raise HTTPException(status_code=422, detail="Setting value is required")
 
     # Security guardrail #7: prevent accidentally exposing proxy/dashboard via admin settings
-    if key == "bind_localhost_only" and val.strip().lower() in ("false", "0", "no"):
-        if not settings.security.allow_public_bind_override:
-            raise HTTPException(
-                status_code=403,
-                detail="Disabling bind_localhost_only via API is blocked by security policy",
-            )
-    if key in ("proxy_host", "dashboard_host") and settings.security.bind_localhost_only:
-        if not _is_loopback_host(val):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Cannot set {key} to non-loopback address '{val}' while bind_localhost_only is enabled",
-            )
+    if (
+        key == "bind_localhost_only"
+        and val.strip().lower() in ("false", "0", "no")
+        and not settings.security.allow_public_bind_override
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Disabling bind_localhost_only via API is blocked by security policy",
+        )
+    if key in ("proxy_host", "dashboard_host") and settings.security.bind_localhost_only and not _is_loopback_host(val):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot set {key} to non-loopback address '{val}' while bind_localhost_only is enabled",
+        )
 
     stored_val = val
     if secret_flag:
         ref = f"setting:{key}"
-        get_vault().store_secret(ref, val)
+        try:
+            get_vault().store_secret(ref, val)
+        except SecretVaultError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         stored_val = ref
 
     setting = await session.get(Setting, key)
@@ -1179,15 +1187,23 @@ async def export_admin_data(session: AsyncSession = Depends(get_db)) -> dict[str
     """Export non-secret providers, policies, requests, and protection events to exports_dir."""
     settings = get_settings()
     settings.storage.exports_dir.mkdir(parents=True, exist_ok=True)
-    export_path = settings.storage.exports_dir / f"tokenguard-export-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json"
+    export_path = settings.storage.exports_dir / f"tokenguard-export-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}.json"
 
     providers = (await session.execute(select(Provider))).scalars().all()
     policies = (await session.execute(select(RoutingPolicy))).scalars().all()
-    requests = (await session.execute(select(RequestRecord).order_by(desc(RequestRecord.started_at)).limit(1000))).scalars().all()
-    events = (await session.execute(select(ProtectionEvent).order_by(desc(ProtectionEvent.created_at)).limit(1000))).scalars().all()
+    requests = (
+        (await session.execute(select(RequestRecord).order_by(desc(RequestRecord.started_at)).limit(1000)))
+        .scalars()
+        .all()
+    )
+    events = (
+        (await session.execute(select(ProtectionEvent).order_by(desc(ProtectionEvent.created_at)).limit(1000)))
+        .scalars()
+        .all()
+    )
 
     payload = {
-        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_at": datetime.now(UTC).isoformat(),
         "providers": [
             {"id": p.id, "name": p.name, "type": p.type.value, "base_url": p.base_url, "enabled": p.enabled}
             for p in providers

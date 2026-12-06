@@ -7,18 +7,25 @@ import json
 import time
 import uuid
 from collections import defaultdict, deque
-from typing import Callable
+from collections.abc import Callable
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from tokenguard.config.settings import get_settings
-from tokenguard.core.context import RequestContext, create_request_context, get_request_context, reset_request_context, set_request_context
+from tokenguard.core.context import (
+    create_request_context,
+    get_request_context,
+    reset_request_context,
+    set_request_context,
+)
 from tokenguard.core.logging import get_logger
 
-
 logger = get_logger(__name__)
+
+
+_HTTP_BAD_REQUEST = 400
+_WINDOW_SECONDS = 60.0
 
 
 class CorrelationIdMiddleware(BaseHTTPMiddleware):
@@ -59,21 +66,19 @@ class CorrelationIdMiddleware(BaseHTTPMiddleware):
 
         try:
             response = await call_next(request)
-            ctx.latency_ms = int((time.perf_counter() - start_time) * 1000)
-            ctx.response_status_code = response.status_code
-            ctx.status = "completed" if response.status_code < 400 else "failed"
-
-            # Add correlation ID to response headers
-            response.headers[self.header_name] = correlation_id
-
-            return response
         except Exception as e:
             ctx.latency_ms = int((time.perf_counter() - start_time) * 1000)
             ctx.status = "failed"
             ctx.error_code = type(e).__name__
             ctx.error_message = str(e)
-            logger.error("Request failed", error=str(e), correlation_id=correlation_id)
+            logger.exception("Request failed", error=str(e), correlation_id=correlation_id)
             raise
+        else:
+            ctx.latency_ms = int((time.perf_counter() - start_time) * 1000)
+            ctx.response_status_code = response.status_code
+            ctx.status = "completed" if response.status_code < _HTTP_BAD_REQUEST else "failed"
+            response.headers[self.header_name] = correlation_id
+            return response
         finally:
             reset_request_context(token)
 
@@ -274,7 +279,7 @@ class RateLimitMiddleware:
 
         async with self._lock:
             dq = self._hits[client_ip]
-            while dq and (now - dq[0]) > 60.0:
+            while dq and (now - dq[0]) > _WINDOW_SECONDS:
                 dq.popleft()
             if len(dq) >= self.requests_per_minute:
                 body = json.dumps(
