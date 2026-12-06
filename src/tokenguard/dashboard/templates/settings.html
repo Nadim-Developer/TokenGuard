@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% set title = "Settings" %}
+
+{% block content %}
+<div class="space-y-6 max-w-3xl">
+    <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Settings</h2>
+
+    <!-- General Settings -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+        <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">General</h3>
+        <div class="space-y-4">
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Proxy Host</label>
+                <input type="text" id="setting-proxy-host" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="127.0.0.1">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Proxy Port</label>
+                <input type="number" id="setting-proxy-port" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="8080">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Dashboard Port</label>
+                <input type="number" id="setting-dashboard-port" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="8081">
+            </div>
+            <div class="flex items-center gap-2">
+                <input type="checkbox" id="setting-pass-through" class="rounded" checked>
+                <label for="setting-pass-through" class="text-sm">Pass-through mode (no optimization by default)</label>
+            </div>
+            <div class="flex items-center gap-2">
+                <input type="checkbox" id="setting-bind-localhost" class="rounded" checked>
+                <label for="setting-bind-localhost" class="text-sm">Bind to localhost only (security)</label>
+            </div>
+            <button onclick="saveGeneralSettings()" class="btn-primary">Save General Settings</button>
+        </div>
+    </div>
+
+    <!-- Security Settings -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+        <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Security</h3>
+        <div class="space-y-4">
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Request Timeout (seconds)</label>
+                <input type="number" id="setting-request-timeout" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="120">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Max Request Size (MB)</label>
+                <input type="number" id="setting-max-request-size" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="50">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Max Log Body Chars</label>
+                <input type="number" id="setting-max-log-chars" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="2000">
+            </div>
+            <button onclick="saveSecuritySettings()" class="btn-primary">Save Security Settings</button>
+        </div>
+    </div>
+
+    <!-- Storage Settings -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+        <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Storage & Data Retention</h3>
+        <div class="space-y-4">
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Data Directory</label>
+                <input type="text" id="setting-data-dir" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="./data">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Max Cache Size (MB)</label>
+                <input type="number" id="setting-max-cache-size" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="500">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Default Cache TTL (seconds)</label>
+                <input type="number" id="setting-cache-ttl" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="3600">
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Request Retention (days)</label>
+                <input type="number" id="setting-retention-days" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="30">
+            </div>
+            <button onclick="saveStorageSettings()" class="btn-primary">Save Storage Settings</button>
+        </div>
+    </div>
+
+    <!-- Danger Zone -->
+    <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-6">
+        <h3 class="text-lg font-semibold text-red-800 dark:text-red-300 mb-4">Danger Zone</h3>
+        <div class="space-y-4">
+            <button onclick="exportData()" class="btn-secondary">
+                <i class="fas fa-download mr-2"></i>Export All Data
+            </button>
+            <button onclick="deleteAllData()" class="btn-danger">
+                <i class="fas fa-trash mr-2"></i>Delete All Local Data
+            </button>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    async function loadSettings() {
+        try {
+            const settings = await apiGet('/settings');
+            // Populate form fields
+            Object.entries(settings).forEach(([key, value]) => {
+                const el = document.getElementById(`setting-${key.replace(/_/g, '-')}`);
+                if (el) {
+                    if (el.type === 'checkbox') el.checked = value === 'true' || value === true;
+                    else el.value = value;
+                }
+            });
+        } catch (error) {
+            console.error('Failed to load settings:', error);
+        }
+    }
+
+    async function saveGeneralSettings() {
+        const settings = {
+            'proxy_host': document.getElementById('setting-proxy-host').value,
+            'proxy_port': document.getElementById('setting-proxy-port').value,
+            'dashboard_port': document.getElementById('setting-dashboard-port').value,
+            'pass_through_mode': document.getElementById('setting-pass-through').checked,
+            'bind_localhost_only': document.getElementById('setting-bind-localhost').checked,
+        };
+        await saveSettings(settings);
+    }
+
+    async function saveSecuritySettings() {
+        const settings = {
+            'request_timeout_seconds': document.getElementById('setting-request-timeout').value,
+            'max_request_size_mb': document.getElementById('setting-max-request-size').value,
+            'max_request_body_log_chars': document.getElementById('setting-max-log-chars').value,
+        };
+        await saveSettings(settings);
+    }
+
+    async function saveStorageSettings() {
+        const settings = {
+            'data_dir': document.getElementById('setting-data-dir').value,
+            'max_cache_size_mb': document.getElementById('setting-max-cache-size').value,
+            'default_cache_ttl_seconds': document.getElementById('setting-cache-ttl').value,
+            'retention_days': document.getElementById('setting-retention-days').value,
+        };
+        await saveSettings(settings);
+    }
+
+    async function saveSettings(settings) {
+        try {
+            for (const [key, value] of Object.entries(settings)) {
+                await apiPut(`/settings/${key}`, { value: String(value), value_type: typeof value === 'boolean' ? 'bool' : 'string' });
+            }
+            showToast('Settings saved', 'success');
+        } catch (error) {
+            showToast('Failed to save settings: ' + error.message, 'error');
+        }
+    }
+
+    async function exportData() {
+        try {
+            const result = await apiPost('/admin/export', {});
+            showToast('Export started', 'success');
+        } catch (error) {
+            showToast('Export failed: ' + error.message, 'error');
+        }
+    }
+
+    async function deleteAllData() {
+        if (!confirm('DELETE ALL DATA: This will remove all providers, models, requests, cache, and settings. This CANNOT be undone. Type "DELETE" to confirm.')) return;
+        const input = prompt('Type "DELETE" to confirm:');
+        if (input !== 'DELETE') return;
+        try {
+            await apiPost('/admin/delete-all-data', {});
+            showToast('All data deleted', 'warning');
+            setTimeout(() => location.reload(), 1000);
+        } catch (error) {
+            showToast('Failed to delete data: ' + error.message, 'error');
+        }
+    }
+
+    loadSettings();
+</script>
+{% endblock %}

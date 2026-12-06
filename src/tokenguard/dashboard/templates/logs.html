@@ -1,0 +1,216 @@
+{% extends "base.html" %}
+{% set title = "Logs & Diagnostics" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex items-center justify-between">
+        <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Logs & Diagnostics</h2>
+        <div class="flex gap-2">
+            <button onclick="refreshLogs()" class="btn-secondary">
+                <i class="fas fa-sync mr-2"></i>Refresh
+            </button>
+            <button onclick="downloadLogs()" class="btn-primary">
+                <i class="fas fa-download mr-2"></i>Download
+            </button>
+        </div>
+    </div>
+
+    <!-- Log Level Filter -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
+        <div class="flex items-center gap-4 flex-wrap">
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">Log Level:</label>
+            <select id="log-level-filter" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                <option value="DEBUG">DEBUG</option>
+                <option value="INFO" selected>INFO</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+            </select>
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">Lines:</label>
+            <select id="log-lines-filter" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                <option value="100">100</option>
+                <option value="500" selected>500</option>
+                <option value="1000">1000</option>
+                <option value="5000">5000</option>
+            </select>
+            <input type="text" id="log-search" placeholder="Filter (correlation ID, error...)" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm w-64">
+        </div>
+    </div>
+
+    <!-- Logs Display -->
+    <div class="bg-gray-900 rounded-lg shadow overflow-hidden">
+        <div class="p-4 border-b border-gray-700 flex items-center justify-between">
+            <h3 class="text-lg font-semibold text-gray-100">Application Logs</h3>
+            <div class="flex items-center gap-2">
+                <label class="flex items-center gap-2 text-sm text-gray-400">
+                    <input type="checkbox" id="auto-scroll" checked class="rounded">
+                    Auto-scroll
+                </label>
+                <label class="flex items-center gap-2 text-sm text-gray-400">
+                    <input type="checkbox" id="auto-refresh" class="rounded">
+                    Auto-refresh (5s)
+                </label>
+            </div>
+        </div>
+        <pre id="logs-content" class="p-4 h-96 overflow-auto font-mono text-sm text-gray-300 whitespace-pre-wrap">
+Loading logs...
+        </pre>
+    </div>
+
+    <!-- Diagnostics -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">System Diagnostics</h3>
+        </div>
+        <div class="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4" id="diagnostics">
+            <div class="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4">
+                <p class="text-sm text-gray-500 dark:text-gray-400">Version</p>
+                <p class="text-xl font-bold text-gray-900 dark:text-white" id="diag-version">-</p>
+            </div>
+            <div class="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4">
+                <p class="text-sm text-gray-500 dark:text-gray-400">Uptime</p>
+                <p class="text-xl font-bold text-gray-900 dark:text-white" id="diag-uptime">-</p>
+            </div>
+            <div class="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4">
+                <p class="text-sm text-gray-500 dark:text-gray-400">Python</p>
+                <p class="text-xl font-bold text-gray-900 dark:text-white" id="diag-python">-</p>
+            </div>
+            <div class="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4">
+                <p class="text-sm text-gray-500 dark:text-gray-400">Memory</p>
+                <p class="text-xl font-bold text-gray-900 dark:text-white" id="diag-memory">-</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Health Checks -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Provider Health</h3>
+        </div>
+        <div class="divide-y divide-gray-200 dark:divide-gray-700" id="health-checks">
+            <div class="p-4 text-center text-gray-500">Loading...</div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    let logPollInterval = null;
+
+    async function refreshLogs() {
+        try {
+            const level = document.getElementById('log-level-filter').value;
+            const lines = document.getElementById('log-lines-filter').value;
+            const search = document.getElementById('log-search').value;
+
+            const params = new URLSearchParams({ level, lines });
+            if (search) params.append('search', search);
+
+            const result = await apiGet(`/logs?${params.toString()}`);
+            document.getElementById('logs-content').textContent = result.logs || 'No logs found';
+        } catch (error) {
+            console.error('Failed to load logs:', error);
+            document.getElementById('logs-content').textContent = 'Failed to load logs: ' + error.message;
+        }
+    }
+
+    async function downloadLogs() {
+        try {
+            const result = await apiGet('/logs/download');
+            const blob = new Blob([result.logs], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `tokenguard-logs-${new Date().toISOString().slice(0,19).replace(/:/g, '-')}.log`;
+            a.click();
+            URL.revokeObjectURL(url);
+        } catch (error) {
+            showToast('Download failed: ' + error.message, 'error');
+        }
+    }
+
+    async function loadDiagnostics() {
+        try {
+            const diag = await apiGet('/diagnostics');
+            document.getElementById('diag-version').textContent = diag.version || '-';
+            document.getElementById('diag-uptime').textContent = formatDuration(diag.uptime_seconds * 1000) || '-';
+            document.getElementById('diag-python').textContent = diag.python_version || '-';
+            document.getElementById('diag-memory').textContent = formatBytes(diag.memory_bytes) || '-';
+        } catch (error) {
+            console.error('Failed to load diagnostics:', error);
+        }
+    }
+
+    async function loadHealthChecks() {
+        try {
+            const health = await apiGet('/health/providers');
+            const container = document.getElementById('health-checks');
+            if (!health.length) {
+                container.innerHTML = '<div class="p-4 text-center text-gray-500">No providers configured</div>';
+                return;
+            }
+            container.innerHTML = health.map(h => `
+                <div class="p-4 flex items-center justify-between hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                    <div class="flex items-center gap-3">
+                        <span class="status-dot status-${h.healthy ? 'active' : 'error'}"></span>
+                        <div>
+                            <p class="font-medium text-gray-900 dark:text-white">${h.name}</p>
+                            <p class="text-sm text-gray-500 dark:text-gray-400">${h.type} • ${h.base_url}</p>
+                        </div>
+                    </div>
+                    <div class="text-right">
+                        <p class="text-sm ${h.healthy ? 'text-green-600' : 'text-red-600'} font-medium">
+                            ${h.healthy ? 'Healthy' : 'Unhealthy'}
+                        </p>
+                        ${h.last_checked ? `<p class="text-xs text-gray-500">Last checked: ${timeAgo(h.last_checked)}</p>` : ''}
+                        ${h.error ? `<p class="text-xs text-red-600">${h.error}</p>` : ''}
+                    </div>
+                </div>
+            `).join('');
+        } catch (error) {
+            console.error('Failed to load health checks:', error);
+        }
+    }
+
+    function startAutoRefresh() {
+        if (document.getElementById('auto-refresh').checked) {
+            logPollInterval = setInterval(refreshLogs, 5000);
+        } else if (logPollInterval) {
+            clearInterval(logPollInterval);
+            logPollInterval = null;
+        }
+    }
+
+    document.getElementById('auto-refresh').addEventListener('change', startAutoRefresh);
+    document.getElementById('log-level-filter').addEventListener('change', refreshLogs);
+    document.getElementById('log-lines-filter').addEventListener('change', refreshLogs);
+    document.getElementById('log-search').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') refreshLogs();
+    });
+
+    // Auto-scroll
+    const logsContent = document.getElementById('logs-content');
+    logsContent.addEventListener('scroll', () => {
+        // User scrolled up, disable auto-scroll
+        if (logsContent.scrollTop + logsContent.clientHeight < logsContent.scrollHeight - 50) {
+            document.getElementById('auto-scroll').checked = false;
+        }
+    });
+
+    // Observe for new content
+    const observer = new MutationObserver(() => {
+        if (document.getElementById('auto-scroll').checked) {
+            logsContent.scrollTop = logsContent.scrollHeight;
+        }
+    });
+    observer.observe(logsContent, { childList: true, characterData: true, subtree: true });
+
+    refreshLogs();
+    loadDiagnostics();
+    loadHealthChecks();
+
+    // Refresh diagnostics every 30 seconds
+    setInterval(loadDiagnostics, 30000);
+    setInterval(loadHealthChecks, 30000);
+</script>
+{% endblock %}

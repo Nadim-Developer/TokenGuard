@@ -1,0 +1,232 @@
+{% extends "base.html" %}
+{% set title = "Agent Protection" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex items-center justify-between">
+        <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Agent Protection</h2>
+        <button onclick="showCreateRuleModal()" class="btn-primary">
+            <i class="fas fa-plus mr-2"></i>Add Rule
+        </button>
+    </div>
+
+    <!-- Active Rules -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Protection Rules</h3>
+        </div>
+        <div class="divide-y divide-gray-200 dark:divide-gray-700" id="protection-rules">
+            <div class="p-4 text-center text-gray-500">Loading...</div>
+        </div>
+    </div>
+
+    <!-- Recent Events -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Recent Protection Events</h3>
+            <select id="protection-time-range" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                <option value="1">Last Hour</option>
+                <option value="24" selected>Last 24 Hours</option>
+                <option value="168">Last 7 Days</option>
+            </select>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full">
+                <thead class="bg-gray-50 dark:bg-gray-700">
+                    <tr>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Time</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Signal</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Threshold</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Actual</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Action</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Reason</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Session</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Resolved</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-200 dark:divide-gray-700" id="protection-events">
+                    <tr><td colspan="8" class="px-4 py-8 text-center text-gray-500">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Emergency Stop -->
+    <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-6">
+        <div class="flex items-center justify-between">
+            <div>
+                <h3 class="text-lg font-semibold text-red-800 dark:text-red-300">Emergency Stop</h3>
+                <p class="text-sm text-red-700 dark:text-red-400 mt-1">Immediately block all proxy-managed traffic. Use only in critical situations.</p>
+            </div>
+            <button onclick="emergencyStop()" class="btn-danger">
+                <i class="fas fa-stop-circle mr-2"></i>Emergency Stop
+            </button>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    async function loadProtection() {
+        try {
+            const [rules, events] = await Promise.all([
+                apiGet('/protection/rules'),
+                apiGet(`/protection/events?hours=${document.getElementById('protection-time-range').value}&limit=100`),
+            ]);
+            renderRules(rules);
+            renderEvents(events);
+        } catch (error) {
+            console.error('Failed to load protection:', error);
+            showToast('Failed to load protection data', 'error');
+        }
+    }
+
+    function renderRules(rules) {
+        const container = document.getElementById('protection-rules');
+        if (!rules.length) {
+            container.innerHTML = '<div class="p-4 text-center text-gray-500">No protection rules configured</div>';
+            return;
+        }
+        container.innerHTML = rules.map(r => `
+            <div class="p-4 flex items-center justify-between hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <div class="flex-1">
+                    <div class="flex items-center gap-3">
+                        <h4 class="font-medium text-gray-900 dark:text-white">${r.name}</h4>
+                        <span class="px-2 py-1 text-xs rounded-full ${r.enabled ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-800'}">${r.enabled ? 'Enabled' : 'Disabled'}</span>
+                    </div>
+                    <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">${r.signal_type} > ${r.threshold} ${r.action}</p>
+                </div>
+                <div class="flex items-center gap-2">
+                    <label class="relative inline-flex items-center cursor-pointer">
+                        <input type="checkbox" class="sr-only peer" ${r.enabled ? 'checked' : ''} onchange="toggleRule('${r.id}', this.checked)">
+                        <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
+                    </label>
+                    <button onclick="deleteRule('${r.id}')" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
+                </div>
+            </div>
+        `).join('');
+    }
+
+    function renderEvents(events) {
+        const tbody = document.getElementById('protection-events');
+        if (!events.length) {
+            tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-gray-500">No protection events</td></tr>';
+            return;
+        }
+        tbody.innerHTML = events.map(e => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${timeAgo(e.created_at)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${e.signal_type}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${e.threshold_value}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${e.actual_value}</td>
+                <td class="px-4 py-3">
+                    <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300">${e.action}</span>
+                </td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 max-w-xs truncate">${e.reason}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.session_tag || '-'}</td>
+                <td class="px-4 py-3">
+                    <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${e.resolved ? 'bg-green-100 text-green-800' : 'bg-yellow-100 text-yellow-800'}">
+                        ${e.resolved ? 'Yes' : 'Pending'}
+                    </span>
+                </td>
+            </tr>
+        `).join('');
+    }
+
+    function showCreateRuleModal() {
+        const modal = showModal(`
+            <div class="p-6 max-w-md">
+                <h3 class="text-lg font-semibold mb-4">Create Protection Rule</h3>
+                <form id="rule-form" class="space-y-4">
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Name</label>
+                        <input type="text" name="name" required class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Signal Type</label>
+                        <select name="signal_type" required class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white">
+                            <option value="loop">Repeated Request Pattern (Loop)</option>
+                            <option value="retry">Excessive Retries</option>
+                            <option value="token_volume">Token Volume Spike</option>
+                            <option value="budget">Budget Exceeded</option>
+                            <option value="frequency">High Request Frequency</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Threshold</label>
+                        <input type="number" name="threshold" step="0.1" required class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" placeholder="e.g., 10">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Action</label>
+                        <select name="action" required class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white">
+                            <option value="observe">Observe</option>
+                            <option value="warn">Warn</option>
+                            <option value="throttle">Throttle</option>
+                            <option value="pause">Pause / Require Approval</option>
+                            <option value="block">Block</option>
+                        </select>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <input type="checkbox" name="enabled" id="rule-enabled" class="rounded" checked>
+                        <label for="rule-enabled" class="text-sm">Enabled</label>
+                    </div>
+                    <div class="flex justify-end gap-3 pt-4">
+                        <button type="button" onclick="closeModal(this.closest('.fixed'))" class="btn-secondary">Cancel</button>
+                        <button type="submit" class="btn-primary">Create</button>
+                    </div>
+                </form>
+            </div>
+        `);
+        modal.querySelector('#rule-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const formData = new FormData(e.target);
+            const data = Object.fromEntries(formData);
+            data.enabled = data.enabled === 'on';
+            data.threshold = parseFloat(data.threshold);
+            try {
+                await apiPost('/protection/rules', data);
+                showToast('Rule created', 'success');
+                closeModal(modal);
+                loadProtection();
+            } catch (error) {
+                showToast('Failed to create rule: ' + error.message, 'error');
+            }
+        });
+    }
+
+    async function toggleRule(id, enabled) {
+        try {
+            await apiPatch(`/protection/rules/${id}`, { enabled });
+            showToast('Rule updated', 'success');
+        } catch (error) {
+            showToast('Failed to update rule', 'error');
+            loadProtection();
+        }
+    }
+
+    async function deleteRule(id) {
+        if (!confirm('Delete this rule?')) return;
+        try {
+            await apiDelete(`/protection/rules/${id}`);
+            showToast('Rule deleted', 'success');
+            loadProtection();
+        } catch (error) {
+            showToast('Failed to delete rule', 'error');
+        }
+    }
+
+    async function emergencyStop() {
+        if (!confirm('EMERGENCY STOP: This will block ALL proxy traffic. Are you sure?')) return;
+        try {
+            await apiPost('/protection/emergency-stop', {});
+            showToast('Emergency stop activated', 'warning');
+        } catch (error) {
+            showToast('Failed to activate emergency stop', 'error');
+        }
+    }
+
+    document.getElementById('protection-time-range').addEventListener('change', loadProtection);
+    loadProtection();
+</script>
+{% endblock %}

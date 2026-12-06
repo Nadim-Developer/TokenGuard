@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+{% set title = "Live Activity" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex items-center justify-between flex-wrap gap-4">
+        <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Request Explorer</h2>
+        <div class="flex items-center gap-4 flex-wrap">
+            <select id="status-filter" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                <option value="">All Status</option>
+                <option value="completed">Completed</option>
+                <option value="failed">Failed</option>
+                <option value="blocked">Blocked</option>
+                <option value="cached">Cached</option>
+                <option value="streaming">Streaming</option>
+            </select>
+            <select id="model-filter" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                <option value="">All Models</option>
+            </select>
+            <input type="text" id="search-input" placeholder="Search correlation ID, session..." class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm w-64">
+            <button onclick="loadRequests()" class="btn-secondary">Refresh</button>
+        </div>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
+        <table class="w-full">
+            <thead class="bg-gray-50 dark:bg-gray-700">
+                <tr>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Time</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Correlation ID</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Model</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Status</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Tokens</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Cost</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Latency</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Cache</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Session</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-200 dark:divide-gray-700" id="requests-table">
+                <tr><td colspan="10" class="px-4 py-8 text-center text-gray-500">Loading...</td></tr>
+            </tbody>
+        </table>
+        <div class="px-4 py-3 border-t border-gray-200 dark:border-gray-700 flex items-center justify-between">
+            <span class="text-sm text-gray-500 dark:text-gray-400" id="requests-count">Showing 0 requests</span>
+            <div class="flex gap-2">
+                <button onclick="loadMoreRequests()" class="btn-secondary text-sm" id="load-more-btn">Load More</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    let requestOffset = 0;
+    const REQUEST_LIMIT = 50;
+
+    async function loadRequests(append = false) {
+        if (!append) {
+            requestOffset = 0;
+            document.getElementById('requests-table').innerHTML = '<tr><td colspan="10" class="px-4 py-8 text-center text-gray-500">Loading...</td></tr>';
+        }
+        try {
+            const params = new URLSearchParams({
+                limit: REQUEST_LIMIT,
+                offset: requestOffset,
+            });
+            const status = document.getElementById('status-filter').value;
+            const model = document.getElementById('model-filter').value;
+            if (status) params.append('status', status);
+            if (model) params.append('model', model);
+
+            const requests = await apiGet('/requests?' + params.toString());
+            if (!append) renderRequests(requests);
+            else appendRequests(requests);
+            requestOffset += requests.length;
+            document.getElementById('load-more-btn').style.display = requests.length === REQUEST_LIMIT ? 'block' : 'none';
+        } catch (error) {
+            console.error('Failed to load requests:', error);
+            showToast('Failed to load requests', 'error');
+        }
+    }
+
+    function loadMoreRequests() {
+        loadRequests(true);
+    }
+
+    function renderRequests(requests) {
+        const tbody = document.getElementById('requests-table');
+        if (!requests.length) {
+            tbody.innerHTML = '<tr><td colspan="10" class="px-4 py-8 text-center text-gray-500">No requests found</td></tr>';
+            document.getElementById('requests-count').textContent = 'Showing 0 requests';
+            return;
+        }
+        tbody.innerHTML = requests.map(r => requestRow(r)).join('');
+        document.getElementById('requests-count').textContent = `Showing ${requests.length} requests`;
+    }
+
+    function appendRequests(requests) {
+        const tbody = document.getElementById('requests-table');
+        tbody.innerHTML += requests.map(r => requestRow(r)).join('');
+        const current = parseInt(document.getElementById('requests-count').textContent.match(/\d+/)[0]);
+        document.getElementById('requests-count').textContent = `Showing ${current + requests.length} requests`;
+    }
+
+    function requestRow(r) {
+        const statusClass = r.status === 'completed' ? 'bg-green-100 text-green-800' :
+                           r.status === 'failed' ? 'bg-red-100 text-red-800' :
+                           r.status === 'blocked' ? 'bg-orange-100 text-orange-800' :
+                           r.status === 'cached' ? 'bg-blue-100 text-blue-800' :
+                           'bg-gray-100 text-gray-800';
+        const cacheClass = r.cache_status === 'hit' ? 'bg-green-100 text-green-800' :
+                          r.cache_status === 'miss' ? 'bg-gray-100 text-gray-800' :
+                          r.cache_status === 'bypass' ? 'bg-yellow-100 text-yellow-800' :
+                          '';
+
+        return `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${timeAgo(r.started_at)}</td>
+                <td class="px-4 py-3 text-sm font-mono text-gray-500 dark:text-gray-400">${r.correlation_id}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${r.selected_model || r.requested_model || '-'}</td>
+                <td class="px-4 py-3">
+                    <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${statusClass}">
+                        ${r.status}
+                    </span>
+                </td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(r.total_tokens || 0)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${r.estimated_cost_usd ? formatCurrency(r.estimated_cost_usd) : '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${r.latency_ms ? formatDuration(r.latency_ms) : '-'}</td>
+                <td class="px-4 py-3">
+                    ${r.cache_status ? `<span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${cacheClass}">${r.cache_status}</span>` : '-'}
+                </td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${r.session_tag || '-'}</td>
+                <td class="px-4 py-3">
+                    <button onclick="showRequestDetail('${r.correlation_id}')" class="text-primary-600 hover:text-primary-700 text-sm">Detail</button>
+                </td>
+            </tr>
+        `;
+    }
+
+    async function showRequestDetail(correlationId) {
+        try {
+            const requests = await apiGet(`/requests?limit=1`);
+            const req = requests.find(r => r.correlation_id === correlationId);
+            if (!req) throw new Error('Request not found');
+
+            const modal = showModal(`
+                <div class="p-6 max-w-3xl max-h-[80vh] overflow-auto">
+                    <div class="flex items-center justify-between mb-4">
+                        <h3 class="text-lg font-semibold">Request Detail: ${correlationId}</h3>
+                        <button onclick="closeModal(this.closest('.fixed'))" class="text-gray-500 hover:text-gray-700"><i class="fas fa-times text-xl"></i></button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-4 text-sm">
+                        <div><span class="text-gray-500">Status:</span> <span class="font-medium">${req.status}</span></div>
+                        <div><span class="text-gray-500">Model:</span> <span class="font-medium font-mono">${req.selected_model || req.requested_model || '-'}</span></div>
+                        <div><span class="text-gray-500">Routing:</span> <span class="font-medium">${req.routing_decision || '-'}</span></div>
+                        <div><span class="text-gray-500">Tokens:</span> <span class="font-medium">${formatNumber(req.total_tokens || 0)} (in: ${req.prompt_tokens || 0}, out: ${req.completion_tokens || 0})</span></div>
+                        <div><span class="text-gray-500">Cached:</span> <span class="font-medium">${req.cached_tokens || 0}</span></div>
+                        <div><span class="text-gray-500">Cost:</span> <span class="font-medium">${req.estimated_cost_usd ? formatCurrency(req.estimated_cost_usd) : '-'}</span></div>
+                        <div><span class="text-gray-500">Latency:</span> <span class="font-medium">${req.latency_ms ? formatDuration(req.latency_ms) : '-'}</span></div>
+                        <div><span class="text-gray-500">Upstream:</span> <span class="font-medium">${req.upstream_latency_ms ? formatDuration(req.upstream_latency_ms) : '-'}</span></div>
+                        <div><span class="text-gray-500">Cache:</span> <span class="font-medium">${req.cache_status || '-'}</span></div>
+                        <div><span class="text-gray-500">Protection:</span> <span class="font-medium">${req.protection_triggered ? req.protection_action : 'None'}</span></div>
+                        <div><span class="text-gray-500">Session:</span> <span class="font-medium">${req.session_tag || '-'}</span></div>
+                        <div><span class="text-gray-500">Agent:</span> <span class="font-medium">${req.agent_tag || '-'}</span></div>
+                    </div>
+                    ${req.error_message ? `<div class="mt-4 p-3 bg-red-50 dark:bg-red-900/30 rounded-lg text-red-800 dark:text-red-300 text-sm"><strong>Error:</strong> ${req.error_message}</div>` : ''}
+                </div>
+            `);
+        } catch (error) {
+            showToast('Failed to load request detail', 'error');
+        }
+    }
+
+    document.getElementById('search-input').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') loadRequests();
+    });
+
+    ['status-filter', 'model-filter'].forEach(id => {
+        document.getElementById(id).addEventListener('change', () => loadRequests());
+    });
+
+    loadRequests();
+</script>
+{% endblock %}

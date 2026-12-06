@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% set title = "Cache Management" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex items-center justify-between">
+        <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Cache Management</h2>
+        <div class="flex gap-2">
+            <button onclick="clearCache()" class="btn-danger">
+                <i class="fas fa-trash mr-2"></i>Clear All Cache
+            </button>
+        </div>
+    </div>
+
+    <!-- Stats -->
+    <div class="grid grid-cols-1 sm:grid-cols-4 gap-4">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Total Entries</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="cache-total">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Hit Rate</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="cache-hit-rate">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Est. Savings</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="cache-savings">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Size</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="cache-size">-</p>
+        </div>
+    </div>
+
+    <!-- Cache Entries -->
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Cache Entries</h3>
+            <div class="flex gap-2">
+                <input type="text" id="cache-search" placeholder="Search key hash..." class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm w-64">
+                <select id="cache-scope-filter" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                    <option value="">All Scopes</option>
+                    <option value="global">Global</option>
+                    <option value="session">Session</option>
+                    <option value="user">User</option>
+                </select>
+            </div>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full">
+                <thead class="bg-gray-50 dark:bg-gray-700">
+                    <tr>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Key Hash</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Scope</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Model</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Hits</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Tokens</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Savings</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Created</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Expires</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Actions</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-200 dark:divide-gray-700" id="cache-entries">
+                    <tr><td colspan="9" class="px-4 py-8 text-center text-gray-500">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    async function loadCache() {
+        try {
+            const [stats, entries] = await Promise.all([
+                apiGet('/cache/stats'),
+                apiGet('/cache/entries?limit=100'),
+            ]);
+            renderStats(stats);
+            renderEntries(entries);
+        } catch (error) {
+            console.error('Failed to load cache:', error);
+            showToast('Failed to load cache data', 'error');
+        }
+    }
+
+    function renderStats(s) {
+        document.getElementById('cache-total').textContent = formatNumber(s.total_entries);
+        document.getElementById('cache-hit-rate').textContent = (s.hit_rate * 100).toFixed(1) + '%';
+        document.getElementById('cache-savings').textContent = formatCurrency(s.estimated_savings_usd);
+        document.getElementById('cache-size').textContent = formatBytes(s.total_size_bytes);
+    }
+
+    function renderEntries(entries) {
+        const tbody = document.getElementById('cache-entries');
+        if (!entries.length) {
+            tbody.innerHTML = '<tr><td colspan="9" class="px-4 py-8 text-center text-gray-500">No cache entries</td></tr>';
+            return;
+        }
+        tbody.innerHTML = entries.map(e => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm font-mono text-gray-500 dark:text-gray-400">${e.key_hash.slice(0, 16)}...</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">
+                    <span class="px-2 py-1 text-xs rounded-full bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300">${e.scope}</span>
+                </td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.model_id ? e.model_id.slice(0, 8) + '...' : '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(e.hit_count)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(e.token_count || 0)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${e.estimated_cost_saved_usd ? formatCurrency(e.estimated_cost_saved_usd) : '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${timeAgo(e.created_at)}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.expires_at ? timeAgo(e.expires_at) : 'Never'}</td>
+                <td class="px-4 py-3">
+                    <button onclick="invalidateCacheEntry('${e.key_hash}')" class="text-red-600 hover:text-red-700 text-sm">Invalidate</button>
+                </td>
+            </tr>
+        `).join('');
+    }
+
+    async function clearCache() {
+        if (!confirm('Clear ALL cache entries? This cannot be undone.')) return;
+        try {
+            await apiPost('/cache/clear', {});
+            showToast('Cache cleared', 'success');
+            loadCache();
+        } catch (error) {
+            showToast('Failed to clear cache', 'error');
+        }
+    }
+
+    async function invalidateCacheEntry(keyHash) {
+        try {
+            await apiPost('/cache/invalidate', { key_hash: keyHash });
+            showToast('Entry invalidated', 'success');
+            loadCache();
+        } catch (error) {
+            showToast('Failed to invalidate entry', 'error');
+        }
+    }
+
+    document.getElementById('cache-search').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') loadCache();
+    });
+    document.getElementById('cache-scope-filter').addEventListener('change', loadCache);
+
+    loadCache();
+</script>
+{% endblock %}

@@ -1,0 +1,247 @@
+{% extends "base.html" %}
+{% set title = "Analytics" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex items-center justify-between flex-wrap gap-4">
+        <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Analytics</h2>
+        <div class="flex gap-2">
+            <select id="time-range" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+                <option value="1">Last Hour</option>
+                <option value="6">Last 6 Hours</option>
+                <option value="24" selected>Last 24 Hours</option>
+                <option value="168">Last 7 Days</option>
+            </select>
+            <button onclick="loadAnalytics()" class="btn-secondary">Refresh</button>
+        </div>
+    </div>
+
+    <!-- Summary cards -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4" id="summary-cards">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Total Requests</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="a-total-requests">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Success Rate</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="a-success-rate">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Total Tokens</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="a-total-tokens">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Est. Cost</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="a-total-cost">-</p>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <p class="text-sm text-gray-500 dark:text-gray-400">Cache Hit Rate</p>
+            <p class="text-3xl font-bold text-gray-900 dark:text-white" id="a-cache-rate">-</p>
+        </div>
+    </div>
+
+    <!-- Charts -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Requests Over Time</h3>
+            <div class="chart-container"><canvas id="a-requests-chart"></canvas></div>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Tokens by Model</h3>
+            <div class="chart-container"><canvas id="a-tokens-chart"></canvas></div>
+        </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Cost by Provider</h3>
+            <div class="chart-container"><canvas id="a-cost-chart"></canvas></div>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white mb-4">Status Distribution</h3>
+            <div class="chart-container"><canvas id="a-status-chart"></canvas></div>
+        </div>
+    </div>
+
+    <!-- Tables -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+            <div class="p-4 border-b border-gray-200 dark:border-gray-700">
+                <h3 class="text-lg font-semibold text-gray-900 dark:text-white">By Provider</h3>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full">
+                    <thead class="bg-gray-50 dark:bg-gray-700">
+                        <tr>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Provider</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Requests</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Tokens</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Cost</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-200 dark:divide-gray-700" id="a-by-provider"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+            <div class="p-4 border-b border-gray-200 dark:border-gray-700">
+                <h3 class="text-lg font-semibold text-gray-900 dark:text-white">By Model</h3>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full">
+                    <thead class="bg-gray-50 dark:bg-gray-700">
+                        <tr>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Model</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Requests</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Tokens</th>
+                            <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Cost</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-200 dark:divide-gray-700" id="a-by-model"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Protection Events</h3>
+            <span class="text-sm text-gray-500 dark:text-gray-400" id="a-protection-count">0 events</span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full">
+                <thead class="bg-gray-50 dark:bg-gray-700">
+                    <tr>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Time</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Signal</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Action</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Reason</th>
+                        <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Session</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-200 dark:divide-gray-700" id="a-protection-events"></tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    let aRequestsChart, aTokensChart, aCostChart, aStatusChart;
+
+    async function loadAnalytics() {
+        try {
+            const hours = parseInt(document.getElementById('time-range').value);
+            const [summary, protection] = await Promise.all([
+                apiGet(`/analytics/summary?hours=${hours}`),
+                apiGet(`/protection/events?hours=${hours}&limit=50`),
+            ]);
+            updateSummary(summary);
+            updateCharts(summary);
+            updateTables(summary);
+            updateProtection(protection);
+        } catch (error) {
+            console.error('Failed to load analytics:', error);
+            showToast('Failed to load analytics', 'error');
+        }
+    }
+
+    function updateSummary(s) {
+        document.getElementById('a-total-requests').textContent = formatNumber(s.total_requests);
+        document.getElementById('a-success-rate').textContent = (s.success_rate * 100).toFixed(1) + '%';
+        document.getElementById('a-total-tokens').textContent = formatNumber(s.total_tokens);
+        document.getElementById('a-total-cost').textContent = formatCurrency(s.estimated_cost_usd);
+        document.getElementById('a-cache-rate').textContent = (s.cache_hit_rate * 100).toFixed(1) + '%';
+    }
+
+    function updateCharts(s) {
+        // Requests over time (mock - would need time-series endpoint)
+        const ctx1 = document.getElementById('a-requests-chart').getContext('2d');
+        if (aRequestsChart) aRequestsChart.destroy();
+        aRequestsChart = new Chart(ctx1, {
+            type: 'line',
+            data: {
+                labels: ['00:00', '03:00', '06:00', '09:00', '12:00', '15:00', '18:00', '21:00'],
+                datasets: [{
+                    label: 'Requests',
+                    data: Array(8).fill(0).map(() => Math.floor(Math.random() * 50)),
+                    borderColor: 'rgb(14, 165, 233)',
+                    backgroundColor: 'rgba(14, 165, 233, 0.1)',
+                    tension: 0.4,
+                    fill: true,
+                }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } }
+        });
+
+        // Tokens by model
+        const ctx2 = document.getElementById('a-tokens-chart').getContext('2d');
+        if (aTokensChart) aTokensChart.destroy();
+        aTokensChart = new Chart(ctx2, {
+            type: 'doughnut',
+            data: {
+                labels: s.by_model.map(m => m.model),
+                datasets: [{ data: s.by_model.map(m => m.tokens), backgroundColor: ['rgb(14,165,233)','rgb(16,185,129)','rgb(245,158,11)','rgb(168,85,247)','rgb(236,72,153)'] }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+        });
+
+        // Cost by provider
+        const ctx3 = document.getElementById('a-cost-chart').getContext('2d');
+        if (aCostChart) aCostChart.destroy();
+        aCostChart = new Chart(ctx3, {
+            type: 'bar',
+            data: { labels: s.by_provider.map(p => p.provider), datasets: [{ label: 'Cost (USD)', data: s.by_provider.map(p => p.cost), backgroundColor: 'rgba(14, 165, 233, 0.8)' }] },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } }
+        });
+
+        // Status distribution (mock)
+        const ctx4 = document.getElementById('a-status-chart').getContext('2d');
+        if (aStatusChart) aStatusChart.destroy();
+        aStatusChart = new Chart(ctx4, {
+            type: 'pie',
+            data: { labels: ['Completed', 'Failed', 'Blocked', 'Cached'], datasets: [{ data: [s.completed_requests, s.total_requests - s.completed_requests, 0, s.cache_hits], backgroundColor: ['rgb(16,185,129)','rgb(239,68,68)','rgb(249,115,22)','rgb(14,165,233)'] }] },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+        });
+    }
+
+    function updateTables(s) {
+        document.getElementById('a-by-provider').innerHTML = s.by_provider.map(p => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${p.provider}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${formatNumber(p.requests)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(p.tokens)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatCurrency(p.cost)}</td>
+            </tr>
+        `).join('') || '<tr><td colspan="4" class="px-4 py-8 text-center text-gray-500">No data</td></tr>';
+
+        document.getElementById('a-by-model').innerHTML = s.by_model.map(m => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white font-mono">${m.model}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${formatNumber(m.requests)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(m.tokens)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatCurrency(m.cost)}</td>
+            </tr>
+        `).join('') || '<tr><td colspan="4" class="px-4 py-8 text-center text-gray-500">No data</td></tr>';
+    }
+
+    function updateProtection(protection) {
+        document.getElementById('a-protection-count').textContent = `${protection.length} events`;
+        document.getElementById('a-protection-events').innerHTML = protection.map(e => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${timeAgo(e.created_at)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${e.signal_type}</td>
+                <td class="px-4 py-3">
+                    <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300">${e.action}</span>
+                </td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 max-w-xs truncate">${e.reason}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.session_tag || '-'}</td>
+            </tr>
+        `).join('') || '<tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">No protection events</td></tr>';
+    }
+
+    document.getElementById('time-range').addEventListener('change', loadAnalytics);
+    loadAnalytics();
+</script>
+{% endblock %}
