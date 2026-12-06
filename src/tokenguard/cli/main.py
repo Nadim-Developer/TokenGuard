@@ -8,7 +8,8 @@ from pathlib import Path
 import click
 import uvicorn
 
-from tokenguard.config.settings import get_settings, reset_settings
+from tokenguard.config.settings import _is_loopback_host, get_settings, reset_settings
+from tokenguard.core.security import get_admin_token, get_vault, validate_provider_url
 
 
 @click.group()
@@ -28,17 +29,26 @@ def serve(host: str | None, port: int | None, dashboard_port: int | None, reload
     """Start TokenGuard proxy and dashboard servers."""
     settings = get_settings()
 
-    # Override settings from CLI
+    # Override settings from CLI with localhost safety enforcement
     if host:
+        if settings.security.bind_localhost_only and not _is_loopback_host(host):
+            raise click.ClickException(
+                f"Refusing to bind to non-loopback host '{host}' while security.bind_localhost_only=True"
+            )
         settings.proxy.host = host
     if port:
         settings.proxy.port = port
     if dashboard_port:
         settings.dashboard.port = dashboard_port
 
+    if settings.security.require_admin_auth:
+        get_admin_token(settings)
+
     click.echo(f"Starting TokenGuard v{settings.app_version}")
     click.echo(f"Proxy: http://{settings.proxy.host}:{settings.proxy.port}")
-    click.echo(f"Dashboard: http://{settings.dashboard.host}:{settings.dashboard.port}")
+    click.echo(f"Dashboard: http://{settings.proxy.host}:{settings.proxy.port}/dashboard/")
+    if settings.security.require_admin_auth:
+        click.echo("Admin auth enabled for /api/v1/* (run 'python run.py admin-token' to view token)")
 
     # Run with uvicorn - this will start the main app which includes both proxy and dashboard
     uvicorn.run(
@@ -79,28 +89,44 @@ def init_db() -> None:
 @click.argument("provider_name")
 @click.argument("provider_type", type=click.Choice(["openai", "anthropic", "azure_openai", "openrouter", "custom"]))
 @click.argument("base_url")
-@click.option("--api-key", prompt=True, hide_input=True, help="API key (will be stored securely)")
+@click.option("--api-key", prompt=True, hide_input=True, help="API key (stored encrypted in SecretVault)")
 def add_provider(provider_name: str, provider_type: str, base_url: str, api_key: str) -> None:
     """Add a new provider configuration."""
     import asyncio
+    import uuid
     from tokenguard.storage.database import get_session
     from tokenguard.storage.models import Provider, ProviderType, ProviderStatus
 
+    clean_url = validate_provider_url(base_url)
+
     async def _add() -> None:
         async with get_session() as session:
+            provider_id = str(uuid.uuid4())
+            auth_ref = None
+            if api_key and api_key.strip():
+                auth_ref = f"prov:{provider_id}"
+                get_vault().store_secret(auth_ref, api_key.strip())
             provider = Provider(
+                id=provider_id,
                 name=provider_name,
                 type=ProviderType(provider_type),
-                base_url=base_url,
+                base_url=clean_url,
+                auth_ref=auth_ref,
                 enabled=True,
                 status=ProviderStatus.INACTIVE,
             )
             session.add(provider)
             await session.commit()
             click.echo(f"Provider '{provider_name}' added with ID: {provider.id}")
-            click.echo("Note: API key storage not yet implemented - configure via dashboard")
 
     asyncio.run(_add())
+
+
+@cli.command()
+def admin_token() -> None:
+    """Print the local admin token required for /api/v1/* and dashboard login."""
+    settings = get_settings()
+    click.echo(get_admin_token(settings))
 
 
 @cli.command()

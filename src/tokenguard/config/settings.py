@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +25,7 @@ class ProxySettings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["*"])
     correlation_header: str = "x-request-id"
     pass_through_mode: bool = True
+    max_concurrent_requests: int = 64
 
 
 class DashboardSettings(BaseSettings):
@@ -78,6 +80,11 @@ class SecuritySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="TG_SECURITY_", extra="ignore")
 
     bind_localhost_only: bool = True
+    allow_public_bind_override: bool = False
+    require_admin_auth: bool = True
+    admin_token: str = ""
+    master_key: str = ""
+    allow_private_network_providers: bool = True
     api_key_header: str = "authorization"
     mask_keys_in_logs: bool = True
     redact_sensitive_fields: list[str] = Field(
@@ -135,6 +142,17 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     provider: ProviderSettings = Field(default_factory=ProviderSettings)
 
+    @model_validator(mode="after")
+    def enforce_localhost_binding(self) -> Settings:
+        """Prevent accidental exposure on non-loopback interfaces when bind_localhost_only is enabled."""
+        if self.security.bind_localhost_only:
+            for host_name, host_val in (("proxy.host", self.proxy.host), ("dashboard.host", self.dashboard.host)):
+                if not _is_loopback_host(host_val):
+                    raise ValueError(
+                        f"{host_name}='{host_val}' is not a loopback address while security.bind_localhost_only=True"
+                    )
+        return self
+
     def ensure_directories(self) -> None:
         """Create all required directories."""
         for path in [
@@ -144,6 +162,17 @@ class Settings(BaseSettings):
             self.storage.exports_dir,
         ]:
             path.mkdir(parents=True, exist_ok=True)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True if host refers to a local loopback interface."""
+    normalized = host.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
 
 
 _settings: Settings | None = None

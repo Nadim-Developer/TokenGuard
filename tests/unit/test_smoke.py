@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from tokenguard.config.settings import Settings, StorageSettings, reset_settings
+from tokenguard.config.settings import StorageSettings, reset_settings
 from tokenguard.main import create_app
 from tokenguard.storage.database import close_database
 from tokenguard.storage.models import Base
@@ -50,10 +50,12 @@ async def test_app_endpoints_with_temp_db(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("TG_STORAGE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("TG_STORAGE_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("TG_STORAGE_EXPORTS_DIR", str(tmp_path / "exports"))
+    monkeypatch.setenv("TG_SECURITY_ADMIN_TOKEN", "test-smoke-admin-token")
 
     await close_database()
     reset_settings()
     app = create_app()
+    headers = {"Authorization": "Bearer test-smoke-admin-token"}
 
     with TestClient(app) as client:
         health = client.get("/health")
@@ -64,11 +66,14 @@ async def test_app_endpoints_with_temp_db(tmp_path: Path, monkeypatch: pytest.Mo
         assert dashboard.status_code == 200
         assert "TokenGuard" in dashboard.text
 
-        providers = client.get("/api/v1/providers")
+        unauth = client.get("/api/v1/providers")
+        assert unauth.status_code == 401
+
+        providers = client.get("/api/v1/providers", headers=headers)
         assert providers.status_code == 200
         assert providers.json() == []
 
-        summary = client.get("/api/v1/analytics/summary")
+        summary = client.get("/api/v1/analytics/summary", headers=headers)
         assert summary.status_code == 200
         assert summary.json()["total_requests"] == 0
 

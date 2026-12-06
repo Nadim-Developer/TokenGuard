@@ -1,14 +1,39 @@
-"""OpenAI-compatible provider adapter."""
+"""OpenAI-compatible, Anthropic, Azure OpenAI, and OpenRouter provider adapters."""
 
 from __future__ import annotations
 
 import json
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 import httpx
 
-from tokenguard.providers.base import ProviderAdapter, ProviderRequest, ProviderResponse
-from tokenguard.storage.models import Model, Provider
+from tokenguard.providers.base import ProviderAdapter, ProviderRequest, ProviderResponse, adapter_registry
+
+
+def _sanitize_outgoing_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Remove hop-by-hop and conflicting headers before forwarding upstream."""
+    blocked = {
+        "host",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "accept-encoding",
+        "x-admin-token",
+    }
+    return {k: v for k, v in headers.items() if k.lower() not in blocked}
+
+
+def _resolve_upstream_path(base_url: str, request_path: str) -> str:
+    """Resolve request path relative to base_url without duplicating /v1."""
+    clean_path = "/" + request_path.lstrip("/")
+    base_path = urlparse(base_url).path.rstrip("/")
+    if base_path.endswith("/v1") and clean_path.startswith("/v1/"):
+        clean_path = clean_path[3:]
+    elif base_path.endswith("/v1") and clean_path == "/v1":
+        clean_path = ""
+    return clean_path.lstrip("/") or "."
 
 
 class OpenAICompatibleAdapter(ProviderAdapter):
@@ -27,51 +52,63 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        # API key will be added per-request from secure storage
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
     def prepare_request(self, request: ProviderRequest) -> httpx.Request:
-        # Build headers with auth
-        headers = dict(request.headers)
-        auth_header = headers.pop("authorization", None)
-        if auth_header:
-            headers["Authorization"] = auth_header
+        headers = _sanitize_outgoing_headers(request.headers)
+        incoming_auth = None
+        for k in list(headers.keys()):
+            if k.lower() == "authorization":
+                incoming_auth = headers.pop(k)
 
-        # Determine model
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        elif incoming_auth:
+            headers["Authorization"] = incoming_auth
+
         model = request.model or (self.model.model_name if self.model else None)
+        body = dict(request.body) if request.body is not None else None
+        if body is not None:
+            if model and "model" not in body:
+                body["model"] = model
+            if request.stream:
+                body["stream"] = True
+                headers["Accept"] = "text/event-stream"
 
-        # Prepare body
-        body = dict(request.body) if request.body else {}
-        if model and "model" not in body:
-            body["model"] = model
-
-        # Handle streaming
-        if request.stream:
-            body["stream"] = True
-            headers["Accept"] = "text/event-stream"
-
+        base_url = (self.provider.base_url or self.default_base_url).rstrip("/") + "/"
+        rel_path = _resolve_upstream_path(base_url, request.path)
+        full_url = base_url if rel_path == "." else f"{base_url}{rel_path}"
         return httpx.Request(
             method=request.method,
-            url=request.path,
+            url=full_url,
             headers=headers,
-            json=body if body else None,
+            json=body if body is not None and request.method.upper() in ("POST", "PUT", "PATCH") else None,
         )
 
     def parse_response(self, response: httpx.Response) -> ProviderResponse:
-        data = response.json() if response.content else None
+        data: dict[str, Any] | None = None
+        if response.content:
+            try:
+                parsed = response.json()
+                data = parsed if isinstance(parsed, dict) else {"data": parsed}
+            except (ValueError, json.JSONDecodeError):
+                data = {"error": {"message": response.text}}
 
-        # Extract token usage
         prompt_tokens = None
         completion_tokens = None
         total_tokens = None
         cached_tokens = None
 
-        if data and "usage" in data:
+        if data and isinstance(data.get("usage"), dict):
             usage = data["usage"]
             prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("completion_tokens")
             total_tokens = usage.get("total_tokens")
-            cached_tokens = usage.get("prompt_tokens_details", {}).get("cached_tokens")
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict):
+                cached_tokens = details.get("cached_tokens")
 
         return ProviderResponse(
             status_code=response.status_code,
@@ -88,15 +125,15 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             yield chunk
 
     def get_models_endpoint(self) -> str:
-        return "/models"
+        return "models"
 
     def parse_models_response(self, response: httpx.Response) -> list[dict[str, Any]]:
         data = response.json()
-        return data.get("data", [])
+        return data.get("data", []) if isinstance(data, dict) else []
 
 
 class AnthropicAdapter(ProviderAdapter):
-    """Adapter for Anthropic API."""
+    """Adapter for Anthropic Messages API."""
 
     @property
     def provider_type(self) -> str:
@@ -107,73 +144,103 @@ class AnthropicAdapter(ProviderAdapter):
         return "https://api.anthropic.com/v1"
 
     def _get_default_headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "anthropic-version": "2023-06-01",
         }
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        return headers
 
     def prepare_request(self, request: ProviderRequest) -> httpx.Request:
-        headers = dict(request.headers)
-        auth_header = headers.pop("authorization", None)
-        if auth_header:
-            headers["x-api-key"] = auth_header.replace("Bearer ", "")
+        headers = _sanitize_outgoing_headers(request.headers)
+        incoming_auth = None
+        for k in list(headers.keys()):
+            if k.lower() in ("authorization", "x-api-key"):
+                val = headers.pop(k)
+                incoming_auth = incoming_auth or val
+
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        elif incoming_auth:
+            headers["x-api-key"] = incoming_auth.replace("Bearer ", "").strip()
 
         model = request.model or (self.model.model_name if self.model else None)
-        body = dict(request.body) if request.body else {}
+        body = dict(request.body) if request.body is not None else None
 
-        if model and "model" not in body:
-            body["model"] = model
+        if body is not None:
+            if model and "model" not in body:
+                body["model"] = model
+            if "messages" in body:
+                system_text, converted = self._convert_messages(body["messages"])
+                body["messages"] = converted
+                if system_text and "system" not in body:
+                    body["system"] = system_text
+            if "max_tokens" not in body:
+                body["max_tokens"] = 1024
+            if request.stream:
+                body["stream"] = True
+                headers["Accept"] = "text/event-stream"
 
-        # Convert OpenAI-style messages to Anthropic format
-        if "messages" in body:
-            body["messages"] = self._convert_messages(body["messages"])
+        target_path = request.path
+        if target_path.rstrip("/") == "/v1/chat/completions":
+            target_path = "/v1/messages"
 
-        if request.stream:
-            body["stream"] = True
-            headers["Accept"] = "text/event-stream"
-
+        base_url = (self.provider.base_url or self.default_base_url).rstrip("/") + "/"
+        rel_path = _resolve_upstream_path(base_url, target_path)
+        full_url = base_url if rel_path == "." else f"{base_url}{rel_path}"
         return httpx.Request(
             method=request.method,
-            url=request.path,
+            url=full_url,
             headers=headers,
-            json=body if body else None,
+            json=body if body is not None and request.method.upper() in ("POST", "PUT", "PATCH") else None,
         )
 
-    def _convert_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Convert OpenAI messages to Anthropic format."""
-        converted = []
-        system_content = None
+    def _convert_messages(self, messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
+        """Convert OpenAI messages to Anthropic format, preserving system prompt and tool results."""
+        converted: list[dict[str, Any]] = []
+        system_parts: list[str] = []
 
         for msg in messages:
             role = msg.get("role")
             content = msg.get("content")
-
             if role == "system":
-                system_content = content
-            elif role == "user":
-                converted.append({"role": "user", "content": content})
-            elif role == "assistant":
-                converted.append({"role": "assistant", "content": content})
+                if isinstance(content, str) and content:
+                    system_parts.append(content)
+            elif role in ("user", "assistant"):
+                converted.append({"role": role, "content": content or ""})
             elif role == "tool":
-                # Tool results need special handling
-                converted.append({"role": "user", "content": f"Tool result: {content}"})
+                converted.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": msg.get("tool_call_id", "unknown"),
+                                "content": content if isinstance(content, str) else json.dumps(content),
+                            }
+                        ],
+                    }
+                )
 
-        # Anthropic puts system in top-level
-        if system_content:
-            # We'll handle this in the actual request preparation
-            pass
-
-        return converted
+        system_prompt = "\n\n".join(system_parts) if system_parts else None
+        return system_prompt, converted
 
     def parse_response(self, response: httpx.Response) -> ProviderResponse:
-        data = response.json() if response.content else None
+        data: dict[str, Any] | None = None
+        if response.content:
+            try:
+                parsed = response.json()
+                data = parsed if isinstance(parsed, dict) else {"data": parsed}
+            except (ValueError, json.JSONDecodeError):
+                data = {"error": {"message": response.text}}
 
         prompt_tokens = None
         completion_tokens = None
         total_tokens = None
 
-        if data and "usage" in data:
+        if data and isinstance(data.get("usage"), dict):
             usage = data["usage"]
             prompt_tokens = usage.get("input_tokens")
             completion_tokens = usage.get("output_tokens")
@@ -193,11 +260,11 @@ class AnthropicAdapter(ProviderAdapter):
             yield chunk
 
     def get_models_endpoint(self) -> str:
-        return "/models"
+        return "models"
 
     def parse_models_response(self, response: httpx.Response) -> list[dict[str, Any]]:
         data = response.json()
-        return data.get("data", [])
+        return data.get("data", []) if isinstance(data, dict) else []
 
 
 class AzureOpenAIAdapter(OpenAICompatibleAdapter):
@@ -212,16 +279,23 @@ class AzureOpenAIAdapter(OpenAICompatibleAdapter):
         return "https://{resource}.openai.azure.com"
 
     def _get_default_headers(self) -> dict[str, str]:
-        headers = super()._get_default_headers()
-        headers["api-key"] = headers.pop("Authorization", "").replace("Bearer ", "")
-        del headers["Authorization"]
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self.api_key:
+            headers["api-key"] = self.api_key
         return headers
 
     def prepare_request(self, request: ProviderRequest) -> httpx.Request:
-        # Azure uses deployment name in URL path
         http_request = super().prepare_request(request)
+        headers = dict(http_request.headers)
+        auth = headers.pop("authorization", None) or headers.pop("Authorization", None)
+        if self.api_key:
+            headers["api-key"] = self.api_key
+        elif auth and "api-key" not in headers:
+            headers["api-key"] = auth.replace("Bearer ", "").strip()
 
-        # Add api-version query parameter
         url = str(http_request.url)
         if "api-version" not in url:
             separator = "&" if "?" in url else "?"
@@ -230,7 +304,7 @@ class AzureOpenAIAdapter(OpenAICompatibleAdapter):
         return httpx.Request(
             method=http_request.method,
             url=url,
-            headers=http_request.headers,
+            headers=headers,
             content=http_request.content,
         )
 
@@ -253,10 +327,16 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         return headers
 
 
-# Register adapters
-from tokenguard.providers.base import adapter_registry
+class CustomOpenAIAdapter(OpenAICompatibleAdapter):
+    """Adapter for custom OpenAI-compatible endpoints (e.g., Ollama, vLLM, LM Studio)."""
+
+    @property
+    def provider_type(self) -> str:
+        return "custom"
+
 
 adapter_registry.register("openai", OpenAICompatibleAdapter)
 adapter_registry.register("anthropic", AnthropicAdapter)
 adapter_registry.register("azure_openai", AzureOpenAIAdapter)
 adapter_registry.register("openrouter", OpenRouterAdapter)
+adapter_registry.register("custom", CustomOpenAIAdapter)

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 import uuid
 from typing import Callable
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tokenguard.config.settings import get_settings
 from tokenguard.core.context import RequestContext, create_request_context, get_request_context, reset_request_context, set_request_context
@@ -127,19 +129,120 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
-class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
-    """Limit request body size."""
+class RequestSizeLimitMiddleware:
+    """ASGI middleware limiting request body size for both Content-Length and chunked streams."""
 
     def __init__(self, app: ASGIApp, max_size_mb: int = 50) -> None:
-        super().__init__(app)
+        self.app = app
         self.max_size_bytes = max_size_mb * 1024 * 1024
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > self.max_size_bytes:
-            from fastapi.responses import JSONResponse
-            return JSONResponse(
-                status_code=413,
-                content={"error": "Request body too large", "max_size_mb": self.max_size_bytes // (1024 * 1024)},
-            )
-        return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > self.max_size_bytes:
+                    await self._send_413(send)
+                    return
+            except ValueError:
+                pass
+
+        method = scope.get("method", "GET").upper()
+        if method in ("POST", "PUT", "PATCH"):
+            chunks: list[bytes] = []
+            total_bytes = 0
+            while True:
+                message = await receive()
+                if message["type"] == "http.request":
+                    chunk = message.get("body", b"")
+                    total_bytes += len(chunk)
+                    if total_bytes > self.max_size_bytes:
+                        await self._send_413(send)
+                        return
+                    chunks.append(chunk)
+                    if not message.get("more_body", False):
+                        break
+                elif message["type"] == "http.disconnect":
+                    break
+
+            buffered = b"".join(chunks)
+            sent_body = False
+
+            async def replay_receive() -> Message:
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": buffered, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+    async def _send_413(self, send: Send) -> None:
+        body = json.dumps(
+            {
+                "error": "Request body too large",
+                "max_size_mb": max(1, self.max_size_bytes // (1024 * 1024)),
+            }
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+class ConcurrencyLimitMiddleware:
+    """ASGI middleware enforcing bounded concurrent request execution."""
+
+    def __init__(self, app: ASGIApp, max_concurrent: int = 64) -> None:
+        self.app = app
+        self.max_concurrent = max(1, max_concurrent)
+        self._active = 0
+        self._lock = asyncio.Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async with self._lock:
+            if self._active >= self.max_concurrent:
+                body = json.dumps(
+                    {
+                        "error": "Too many concurrent requests",
+                        "max_concurrent_requests": self.max_concurrent,
+                    }
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 429,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"retry-after", b"1"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+            self._active += 1
+
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            async with self._lock:
+                self._active -= 1

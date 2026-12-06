@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from tokenguard.config.settings import get_settings
 from tokenguard.core.logging import get_logger, setup_logging
 from tokenguard.proxy.middleware import (
+    ConcurrencyLimitMiddleware,
     CorrelationIdMiddleware,
     RequestLoggingMiddleware,
     RequestSizeLimitMiddleware,
@@ -71,11 +72,12 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
 
-    # Middleware (order matters - outer to inner)
+    # Middleware (order matters: last added is outermost)
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(RequestSizeLimitMiddleware, max_size_mb=settings.proxy.max_request_size_mb)
-    app.add_middleware(CorrelationIdMiddleware, header_name=settings.proxy.correlation_header)
     app.add_middleware(RequestLoggingMiddleware)
+    app.add_middleware(CorrelationIdMiddleware, header_name=settings.proxy.correlation_header)
+    app.add_middleware(RequestSizeLimitMiddleware, max_size_mb=settings.proxy.max_request_size_mb)
+    app.add_middleware(ConcurrencyLimitMiddleware, max_concurrent=settings.proxy.max_concurrent_requests)
 
     # Health check
     @app.get("/health")

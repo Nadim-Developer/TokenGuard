@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import sys
 from typing import Any
 
@@ -10,6 +11,7 @@ import structlog
 from structlog.types import EventDict, WrappedLogger
 
 from tokenguard.config.settings import get_settings
+from tokenguard.core.security import redact_secret_text
 
 
 def redact_secrets(logger: WrappedLogger, method_name: str, event_dict: EventDict) -> EventDict:
@@ -29,12 +31,16 @@ def redact_secrets(logger: WrappedLogger, method_name: str, event_dict: EventDic
             return result
         elif isinstance(obj, list):
             return [_redact(item, f"{path}[]") for item in obj]
+        elif isinstance(obj, str):
+            return redact_secret_text(obj)
         return obj
 
     # Redact common fields
     for key in list(event_dict.keys()):
         if any(s in key.lower() for s in sensitive):
             event_dict[key] = "***REDACTED***"
+        elif isinstance(event_dict[key], str):
+            event_dict[key] = redact_secret_text(event_dict[key])
 
     # Redact nested structures
     for key in ("request_headers", "request_body", "response_headers", "metadata"):
@@ -58,11 +64,25 @@ def setup_logging() -> None:
     """Configure structured logging."""
     settings = get_settings()
 
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
+    if settings.logging.file_enabled:
+        settings.storage.logs_dir.mkdir(parents=True, exist_ok=True)
+        log_file = settings.storage.logs_dir / "tokenguard.log"
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_file,
+                maxBytes=settings.logging.file_max_size_mb * 1024 * 1024,
+                backupCount=settings.logging.file_backup_count,
+                encoding="utf-8",
+            )
+        )
+
     # Standard library logging
     logging.basicConfig(
         format="%(message)s",
-        stream=sys.stdout,
+        handlers=handlers,
         level=getattr(logging, settings.logging.level),
+        force=True,
     )
 
     # Structlog processors
@@ -79,14 +99,14 @@ def setup_logging() -> None:
     if settings.logging.format == "json":
         processors.append(structlog.processors.JSONRenderer())
     else:
-        processors.append(structlog.dev.ConsoleRenderer(colors=True))
+        processors.append(structlog.dev.ConsoleRenderer(colors=not settings.logging.file_enabled))
 
     structlog.configure(
         processors=processors,
         wrapper_class=structlog.make_filtering_bound_logger(getattr(logging, settings.logging.level)),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
-        cache_logger_on_first_use=True,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
     )
 
 

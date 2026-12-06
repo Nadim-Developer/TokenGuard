@@ -229,36 +229,63 @@
 
         // API helper
         const API_BASE = '/api/v1';
+        let authPromptOpen = false;
 
-        async function apiGet(endpoint) {
-            const response = await fetch(`${API_BASE}${endpoint}`);
+        async function ensureAdminAuth() {
+            if (authPromptOpen) return false;
+            authPromptOpen = true;
+            const token = prompt('Enter TokenGuard Admin Token (run "python run.py admin-token" to view it):');
+            authPromptOpen = false;
+            if (!token) return false;
+            const resp = await fetch(`${API_BASE}/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token }),
+            });
+            return resp.ok;
+        }
+
+        async function apiFetch(endpoint, options = {}, retried = false) {
+            const response = await fetch(`${API_BASE}${endpoint}`, options);
+            if (response.status === 401 && !retried) {
+                const ok = await ensureAdminAuth();
+                if (ok) return apiFetch(endpoint, options, true);
+            }
             if (!response.ok) throw new Error(await response.text());
+            if (response.status === 204) return null;
             return response.json();
         }
 
+        async function apiGet(endpoint) {
+            return apiFetch(endpoint);
+        }
+
         async function apiPost(endpoint, data) {
-            const response = await fetch(`${API_BASE}${endpoint}`, {
+            return apiFetch(endpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data),
             });
-            if (!response.ok) throw new Error(await response.text());
-            return response.json();
+        }
+
+        async function apiPut(endpoint, data) {
+            return apiFetch(endpoint, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data),
+            });
         }
 
         async function apiPatch(endpoint, data) {
-            const response = await fetch(`${API_BASE}${endpoint}`, {
+            return apiFetch(endpoint, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data),
             });
-            if (!response.ok) throw new Error(await response.text());
-            return response.json();
         }
 
         async function apiDelete(endpoint) {
-            const response = await fetch(`${API_BASE}${endpoint}`, { method: 'DELETE' });
-            if (!response.ok) throw new Error(await response.text());
+            return apiFetch(endpoint, { method: 'DELETE' });
         }
 
         // Toast notifications
