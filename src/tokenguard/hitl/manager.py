@@ -1,4 +1,4 @@
-"""Human-in-the-Loop (HITL) approval, pause, and recovery manager."""
+"""Human-in-the-Loop (HITL) approval, pause, expiry, ownership, and recovery manager."""
 
 from __future__ import annotations
 
@@ -8,15 +8,57 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tokenguard.providers.base import circuit_breaker
+from tokenguard.core.logging import get_logger
 from tokenguard.protection.engine import protection_engine
+from tokenguard.providers.base import circuit_breaker
 from tokenguard.storage.models import AgentSession, ProtectionAction, ProtectionEvent
+
+logger = get_logger(__name__)
+
+
+class HITLConflictError(ValueError):
+    """Raised when attempting to resolve an already-resolved HITL event."""
+
+
+class HITLExpiredError(ValueError):
+    """Raised when attempting to approve/resolve an expired HITL event."""
+
+
+class HITLOwnershipError(PermissionError):
+    """Raised when resolver ownership/session scope does not match event ownership."""
 
 
 class HITLManager:
-    """Manages pending protection approvals and session recovery."""
+    """Manages pending protection approvals, expiry, idempotency, audit logs, and recovery."""
 
-    async def list_pending(self, session: AsyncSession, limit: int = 50) -> list[ProtectionEvent]:
+    DEFAULT_TTL_SECONDS = 3600
+
+    async def expire_stale_events(
+        self,
+        session: AsyncSession,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    ) -> int:
+        """Transition expired pending HITL events to resolved='expired'."""
+        res = await session.execute(
+            select(ProtectionEvent).where(ProtectionEvent.resolved == False)  # noqa: E712
+        )
+        now = datetime.now(timezone.utc)
+        expired_count = 0
+        for event in res.scalars().all():
+            if self._is_expired(event, now, ttl_seconds):
+                self._mark_expired(event, now)
+                expired_count += 1
+        if expired_count:
+            await session.flush()
+        return expired_count
+
+    async def list_pending(
+        self,
+        session: AsyncSession,
+        limit: int = 50,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    ) -> list[ProtectionEvent]:
+        await self.expire_stale_events(session, ttl_seconds=ttl_seconds)
         res = await session.execute(
             select(ProtectionEvent)
             .where(
@@ -36,20 +78,51 @@ class HITLManager:
         event_id: str,
         decision: str,
         resolved_by: str = "admin",
+        expected_session_tag: str | None = None,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
     ) -> dict[str, Any] | None:
-        """Approve or reject a protection event and recover paused session state."""
+        """Approve or reject a pending protection event with duplicate & expiry guards."""
         event = await session.get(ProtectionEvent, event_id)
         if not event:
             return None
+
+        if event.resolved:
+            raise HITLConflictError(
+                f"Protection event '{event_id}' already resolved ({event.resolution_action}) by '{event.resolved_by}'"
+            )
+
+        if expected_session_tag and event.session_tag and event.session_tag != expected_session_tag:
+            raise HITLOwnershipError(
+                f"Event '{event_id}' belongs to session '{event.session_tag}', not '{expected_session_tag}'"
+            )
+
+        now = datetime.now(timezone.utc)
+        if self._is_expired(event, now, ttl_seconds):
+            self._mark_expired(event, now)
+            await session.flush()
+            raise HITLExpiredError(f"Protection event '{event_id}' expired before resolution")
 
         normalized = decision.strip().lower()
         if normalized not in ("approved", "rejected", "dismissed"):
             raise ValueError("Decision must be 'approved', 'rejected', or 'dismissed'")
 
         event.resolved = True
-        event.resolved_at = datetime.now(timezone.utc)
+        event.resolved_at = now
         event.resolved_by = resolved_by
         event.resolution_action = normalized
+
+        details = dict(event.details or {})
+        audit_log = list(details.get("audit_log", []))
+        audit_log.append(
+            {
+                "timestamp": now.isoformat(),
+                "action": normalized,
+                "actor": resolved_by,
+                "session_tag": event.session_tag,
+            }
+        )
+        details["audit_log"] = audit_log
+        event.details = details
 
         if normalized == "approved":
             if event.signal_type == "emergency_stop":
@@ -63,6 +136,13 @@ class HITLManager:
                     agent_sess.budget_exceeded = False
             circuit_breaker.reset()
 
+        logger.info(
+            "HITL protection event resolved",
+            event_id=event.id,
+            decision=normalized,
+            resolved_by=resolved_by,
+            session_tag=event.session_tag,
+        )
         await session.flush()
         return {
             "id": event.id,
@@ -70,7 +150,39 @@ class HITLManager:
             "resolution_action": event.resolution_action,
             "resolved_by": event.resolved_by,
             "resolved_at": event.resolved_at.isoformat() if event.resolved_at else None,
+            "audit_log": audit_log,
         }
+
+    @staticmethod
+    def _is_expired(event: ProtectionEvent, now: datetime, ttl_seconds: int) -> bool:
+        details = event.details or {}
+        explicit_exp = details.get("expires_at")
+        if isinstance(explicit_exp, str):
+            try:
+                exp_dt = datetime.fromisoformat(explicit_exp)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                return now > exp_dt
+            except ValueError:
+                pass
+        if ttl_seconds <= 0 or event.created_at is None:
+            return False
+        created = event.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return (now - created).total_seconds() > ttl_seconds
+
+    @staticmethod
+    def _mark_expired(event: ProtectionEvent, now: datetime) -> None:
+        event.resolved = True
+        event.resolved_at = now
+        event.resolved_by = "system"
+        event.resolution_action = "expired"
+        details = dict(event.details or {})
+        audit_log = list(details.get("audit_log", []))
+        audit_log.append({"timestamp": now.isoformat(), "action": "expired", "actor": "system"})
+        details["audit_log"] = audit_log
+        event.details = details
 
 
 hitl_manager = HITLManager()

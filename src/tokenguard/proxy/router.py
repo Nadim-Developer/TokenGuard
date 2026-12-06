@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -82,6 +83,82 @@ class EmbeddingsRequest(BaseModel):
     encoding_format: str | None = None
     dimensions: int | None = None
     user: str | None = None
+
+
+class _SSEUsageAccumulator:
+    """Incrementally parses SSE chunks to extract observed usage or accumulate streamed text."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self.text_parts: list[str] = []
+        self.prompt_tokens: int | None = None
+        self.completion_tokens: int | None = None
+        self.total_tokens: int | None = None
+        self.cached_tokens: int | None = None
+        self.chunks_streamed: int = 0
+        self.bytes_streamed: int = 0
+
+    def feed(self, chunk: bytes) -> None:
+        self.chunks_streamed += 1
+        self.bytes_streamed += len(chunk)
+        self._buf += chunk.decode("utf-8", errors="replace")
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                payload = json.loads(data_str)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            # OpenAI streaming usage chunk
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                if usage.get("prompt_tokens") is not None:
+                    self.prompt_tokens = int(usage["prompt_tokens"])
+                if usage.get("completion_tokens") is not None:
+                    self.completion_tokens = int(usage["completion_tokens"])
+                if usage.get("total_tokens") is not None:
+                    self.total_tokens = int(usage["total_tokens"])
+                details = usage.get("prompt_tokens_details")
+                if isinstance(details, dict) and details.get("cached_tokens") is not None:
+                    self.cached_tokens = int(details["cached_tokens"])
+
+            # Anthropic streaming usage events
+            if payload.get("type") == "message_start":
+                msg = payload.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                    in_tok = msg["usage"].get("input_tokens")
+                    if in_tok is not None:
+                        self.prompt_tokens = int(in_tok)
+            elif payload.get("type") == "message_delta":
+                if isinstance(usage, dict) and usage.get("output_tokens") is not None:
+                    self.completion_tokens = int(usage["output_tokens"])
+
+            # Accumulate streamed delta text for fallback estimation
+            choices = payload.get("choices")
+            if isinstance(choices, list):
+                for ch in choices:
+                    if not isinstance(ch, dict):
+                        continue
+                    delta = ch.get("delta")
+                    if isinstance(delta, dict):
+                        if isinstance(delta.get("content"), str):
+                            self.text_parts.append(delta["content"])
+                        if isinstance(delta.get("tool_calls"), list):
+                            for tc in delta["tool_calls"]:
+                                fn = tc.get("function") if isinstance(tc, dict) else None
+                                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                                    self.text_parts.append(fn["arguments"])
+            delta_obj = payload.get("delta")
+            if isinstance(delta_obj, dict) and isinstance(delta_obj.get("text"), str):
+                self.text_parts.append(delta_obj["text"])
 
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
@@ -225,6 +302,7 @@ async def proxy_request(
             path=full_path,
             model=requested_model,
             body=opt_body,
+            optimization_applied=opt_applied,
         )
         request_record.cache_key_hash = key_hash
         if cached_payload is not None:
@@ -325,6 +403,10 @@ async def proxy_request(
                 request_record.status = RequestStatus.STREAMING
                 request_record.upstream_latency_ms = provider_response.upstream_latency_ms
                 record_id = request_record.id
+                stream_model = request_record.selected_model
+                stream_provider_id = provider.id
+                stream_session_tag = ctx.session_tag
+                stream_est_in = est_tokens
                 await session.commit()
 
                 async def stream_generator(
@@ -332,22 +414,91 @@ async def proxy_request(
                     bound_adapter=adapter,
                     rec_id=record_id,
                     req_start=start_time,
+                    req_obj=request,
+                    prov_id=stream_provider_id,
+                    sel_model=stream_model,
+                    sess_tag=stream_session_tag,
+                    est_in=stream_est_in,
                 ):
+                    acc = _SSEUsageAccumulator()
                     stream_failed = False
+                    disconnected = False
+                    stream_error: str | None = None
                     try:
                         async for chunk in resp_stream:
+                            if await req_obj.is_disconnected():
+                                disconnected = True
+                                break
+                            acc.feed(chunk)
                             yield chunk
-                    except Exception:
-                        stream_failed = True
+                    except (asyncio.CancelledError, GeneratorExit):
+                        disconnected = True
                         raise
+                    except Exception as exc:
+                        stream_failed = True
+                        stream_error = redact_secret_text(str(exc))
+                        err_event = json.dumps({"error": {"message": stream_error, "type": "stream_error"}})
+                        yield f"data: {err_event}\n\n".encode("utf-8")
                     finally:
+                        if hasattr(resp_stream, "aclose"):
+                            try:
+                                await resp_stream.aclose()
+                            except Exception:
+                                pass
                         await bound_adapter.close()
+
+                        observed = acc.prompt_tokens is not None or acc.completion_tokens is not None
+                        p_tok = acc.prompt_tokens if acc.prompt_tokens is not None else est_in
+                        if acc.completion_tokens is not None:
+                            c_tok = acc.completion_tokens
+                        else:
+                            c_tok = estimate_tokens({"prompt": "".join(acc.text_parts)}, sel_model)
+                        t_tok = acc.total_tokens if acc.total_tokens is not None else (p_tok + c_tok)
+
+                        if stream_failed or disconnected:
+                            quality = "partial"
+                        elif observed:
+                            quality = "observed"
+                        else:
+                            quality = "estimated"
+
                         async with get_session() as finish_sess:
                             rec = await finish_sess.get(RequestRecord, rec_id)
                             if rec is not None:
-                                rec.status = RequestStatus.FAILED if stream_failed else RequestStatus.COMPLETED
                                 rec.completed_at = datetime.now(timezone.utc)
                                 rec.latency_ms = int((time.perf_counter() - req_start) * 1000)
+                                rec.prompt_tokens = p_tok
+                                rec.completion_tokens = c_tok
+                                rec.total_tokens = t_tok
+                                rec.cached_tokens = acc.cached_tokens
+                                rec.response_metadata = {
+                                    "usage_quality": quality,
+                                    "chunks_streamed": acc.chunks_streamed,
+                                    "bytes_streamed": acc.bytes_streamed,
+                                }
+                                if stream_failed:
+                                    rec.status = RequestStatus.FAILED
+                                    rec.error_code = "STREAM_ERROR"
+                                    rec.error_message = stream_error
+                                elif disconnected:
+                                    rec.status = RequestStatus.FAILED
+                                    rec.error_code = "CLIENT_DISCONNECTED"
+                                    rec.error_message = "Client disconnected before stream completed"
+                                else:
+                                    rec.status = RequestStatus.COMPLETED
+
+                                cost = await analytics_engine.record_usage(
+                                    session=finish_sess,
+                                    request_id=rec_id,
+                                    provider_id=prov_id,
+                                    model_name=sel_model,
+                                    prompt_tokens=p_tok,
+                                    completion_tokens=c_tok,
+                                    session_tag=sess_tag,
+                                    cache_hit=False,
+                                    quality=quality,
+                                )
+                                rec.estimated_cost_usd = cost
 
                 return StreamingResponse(
                     stream_generator(),
@@ -384,6 +535,10 @@ async def proxy_request(
 
             if provider_response.status_code < 400:
                 request_record.status = RequestStatus.COMPLETED
+                observed_cost = None
+                if isinstance(provider_response.body, dict) and isinstance(provider_response.body.get("usage"), dict):
+                    observed_cost = provider_response.body["usage"].get("cost")
+                usage_quality = "observed" if provider_response.prompt_tokens is not None else "estimated"
                 cost = await analytics_engine.record_usage(
                     session=session,
                     request_id=request_record.id,
@@ -393,9 +548,14 @@ async def proxy_request(
                     completion_tokens=c_tokens or 0,
                     session_tag=ctx.session_tag,
                     cache_hit=False,
-                    quality="observed" if provider_response.prompt_tokens is not None else "estimated",
+                    quality=usage_quality,
+                    observed_cost_usd=observed_cost,
                 )
                 request_record.estimated_cost_usd = cost
+                request_record.response_metadata = {
+                    "usage_quality": usage_quality,
+                    "provider_reported_cost": observed_cost is not None,
+                }
                 if cacheable and provider_response.status_code == 200 and provider_response.body is not None:
                     key_hash = await cache_engine.store(
                         session=session,
@@ -409,6 +569,8 @@ async def proxy_request(
                         response_body=provider_response.body,
                         token_count=t_tokens,
                         estimated_cost_usd=cost,
+                        response_headers=provider_response.headers,
+                        optimization_applied=opt_applied,
                     )
                     request_record.cache_key_hash = key_hash
             else:
@@ -430,6 +592,13 @@ async def proxy_request(
             await adapter.close()
             last_error_code = type(exc).__name__
             last_error = redact_secret_text(str(exc))
+            await protection_engine.record_retry(
+                session=session,
+                scope=auth_scope,
+                session_tag=ctx.session_tag,
+                agent_tag=ctx.agent_tag,
+                request_id=request_record.id,
+            )
             logger.warning(
                 "Candidate provider failed",
                 provider=provider.name,

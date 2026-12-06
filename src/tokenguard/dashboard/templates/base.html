@@ -288,6 +288,17 @@
             return apiFetch(endpoint, { method: 'DELETE' });
         }
 
+        // HTML escape helper to prevent stored/reflected XSS in dynamic UI rows
+        function escapeHtml(value) {
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         // Toast notifications
         function showToast(message, type = 'info') {
             const colors = {
@@ -305,7 +316,7 @@
             const container = document.getElementById('toast-container') || createToastContainer();
             const toast = document.createElement('div');
             toast.className = `flex items-center gap-3 px-4 py-3 rounded-lg shadow-lg ${colors[type]} text-white animate-slide-in`;
-            toast.innerHTML = `<i class="fas ${icons[type]}"></i><span>${message}</span>`;
+            toast.innerHTML = `<i class="fas ${icons[type]}"></i><span>${escapeHtml(message)}</span>`;
             container.appendChild(toast);
             setTimeout(() => toast.remove(), 5000);
         }

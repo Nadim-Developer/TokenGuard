@@ -26,6 +26,7 @@ class ProxySettings(BaseSettings):
     correlation_header: str = "x-request-id"
     pass_through_mode: bool = True
     max_concurrent_requests: int = 64
+    rate_limit_per_minute: int = 120
 
 
 class DashboardSettings(BaseSettings):
@@ -85,6 +86,7 @@ class SecuritySettings(BaseSettings):
     admin_token: str = ""
     master_key: str = ""
     allow_private_network_providers: bool = True
+    auth_max_failures_per_minute: int = 10
     api_key_header: str = "authorization"
     mask_keys_in_logs: bool = True
     redact_sensitive_fields: list[str] = Field(

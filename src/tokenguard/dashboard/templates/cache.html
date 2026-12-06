@@ -101,18 +101,18 @@
         }
         tbody.innerHTML = entries.map(e => `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm font-mono text-gray-500 dark:text-gray-400">${e.key_hash.slice(0, 16)}...</td>
+                <td class="px-4 py-3 text-sm font-mono text-gray-500 dark:text-gray-400">${escapeHtml(e.key_hash.slice(0, 16))}...</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">
-                    <span class="px-2 py-1 text-xs rounded-full bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300">${e.scope}</span>
+                    <span class="px-2 py-1 text-xs rounded-full bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300">${escapeHtml(e.scope)}</span>
                 </td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.model_id ? e.model_id.slice(0, 8) + '...' : '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.model_id ? escapeHtml(e.model_id.slice(0, 8)) + '...' : '-'}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(e.hit_count)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(e.token_count || 0)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${e.estimated_cost_saved_usd ? formatCurrency(e.estimated_cost_saved_usd) : '-'}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${timeAgo(e.created_at)}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.expires_at ? timeAgo(e.expires_at) : 'Never'}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(timeAgo(e.created_at))}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.expires_at ? escapeHtml(timeAgo(e.expires_at)) : 'Never'}</td>
                 <td class="px-4 py-3">
-                    <button onclick="invalidateCacheEntry('${e.key_hash}')" class="text-red-600 hover:text-red-700 text-sm">Invalidate</button>
+                    <button onclick="invalidateCacheEntry('${escapeHtml(e.key_hash)}')" class="text-red-600 hover:text-red-700 text-sm">Invalidate</button>
                 </td>
             </tr>
         `).join('');

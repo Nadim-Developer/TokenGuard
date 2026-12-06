@@ -198,7 +198,7 @@ class AnthropicAdapter(ProviderAdapter):
         )
 
     def _convert_messages(self, messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
-        """Convert OpenAI messages to Anthropic format, preserving system prompt and tool results."""
+        """Convert OpenAI messages to Anthropic format, preserving system prompt, tool_calls, and tool results."""
         converted: list[dict[str, Any]] = []
         system_parts: list[str] = []
 
@@ -208,8 +208,32 @@ class AnthropicAdapter(ProviderAdapter):
             if role == "system":
                 if isinstance(content, str) and content:
                     system_parts.append(content)
-            elif role in ("user", "assistant"):
-                converted.append({"role": role, "content": content or ""})
+            elif role == "user":
+                converted.append({"role": "user", "content": content or ""})
+            elif role == "assistant":
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list) and tool_calls:
+                    blocks: list[dict[str, Any]] = []
+                    if isinstance(content, str) and content:
+                        blocks.append({"type": "text", "text": content})
+                    for tc in tool_calls:
+                        fn = tc.get("function") or {}
+                        raw_args = fn.get("arguments", "{}")
+                        try:
+                            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                        except (ValueError, json.JSONDecodeError):
+                            parsed_args = {"raw": raw_args}
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc.get("id", "tool_1"),
+                                "name": fn.get("name", ""),
+                                "input": parsed_args,
+                            }
+                        )
+                    converted.append({"role": "assistant", "content": blocks})
+                else:
+                    converted.append({"role": "assistant", "content": content or ""})
             elif role == "tool":
                 converted.append(
                     {

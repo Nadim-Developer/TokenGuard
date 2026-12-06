@@ -55,8 +55,8 @@ def upgrade() -> None:
         sa.Column("deprecated", sa.Boolean, default=False, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now(), nullable=False),
+        sa.UniqueConstraint("provider_id", "model_name", name="uq_provider_model"),
     )
-    op.create_unique_constraint("uq_provider_model", "models", ["provider_id", "model_name"])
     op.create_index("ix_models_enabled_provider", "models", ["enabled", "provider_id"])
 
     # Routing Policies table

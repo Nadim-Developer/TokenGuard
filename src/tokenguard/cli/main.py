@@ -130,6 +130,16 @@ def admin_token() -> None:
 
 
 @cli.command()
+def backup_db() -> None:
+    """Create a consistent SQLite backup in the backups directory."""
+    import asyncio
+    from tokenguard.storage.database import backup_database
+
+    dest = asyncio.run(backup_database())
+    click.echo(f"Database backed up to: {dest}")
+
+
+@cli.command()
 def migrate() -> None:
     """Run database migrations."""
     import asyncio

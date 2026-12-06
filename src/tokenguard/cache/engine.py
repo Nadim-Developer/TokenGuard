@@ -1,29 +1,44 @@
-"""Exact-first isolated response cache engine."""
+"""Exact-first isolated response cache engine with size limits and sensitive-data exclusion."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import asc, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.config.settings import get_settings
+from tokenguard.core.security import redact_secret_text
 from tokenguard.storage.models import CacheEntry
 
 
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 class CacheEngine:
-    """Exact-match disk + SQLite metadata cache isolated by caller auth/session scope."""
+    """Exact-match disk + SQLite metadata cache isolated by caller auth/session/model scope."""
 
     def _cache_dir(self) -> Path:
-        cache_dir = get_settings().storage.cache_dir
+        cache_dir = get_settings().storage.cache_dir.resolve()
         cache_dir.mkdir(parents=True, exist_ok=True)
         return cache_dir
+
+    def _entry_path(self, key_hash: str) -> Path:
+        if not _HEX_64_RE.fullmatch(key_hash):
+            raise ValueError("Invalid cache key hash format")
+        cache_dir = self._cache_dir()
+        target = (cache_dir / f"{key_hash}.json").resolve()
+        if target.parent != cache_dir:
+            raise ValueError("Path traversal blocked in cache path")
+        return target
 
     @staticmethod
     def is_cacheable(
@@ -37,16 +52,29 @@ class CacheEngine:
             return False
         headers_lower = {k.lower(): v for k, v in (headers or {}).items()}
         cache_ctrl = headers_lower.get("cache-control", "").lower()
-        if "no-store" in cache_ctrl or "no-cache" in cache_ctrl:
+        if "no-store" in cache_ctrl or "no-cache" in cache_ctrl or "private" in cache_ctrl:
             return False
         tg_cache = headers_lower.get("x-tokenguard-cache", "").lower()
         if tg_cache in ("false", "0", "bypass", "no"):
             return False
         if tg_cache in ("true", "1", "yes"):
             return True
-        # Exact-first default: cache deterministic (temperature == 0) or embeddings requests
         temp = body.get("temperature")
         return temp == 0 or temp == 0.0 or "input" in body
+
+    @staticmethod
+    def is_response_sensitive(response_headers: dict[str, str] | None, response_body: dict[str, Any]) -> bool:
+        """Exclude responses carrying cookies, private cache headers, or secret tokens."""
+        headers_lower = {k.lower(): v for k, v in (response_headers or {}).items()}
+        if "set-cookie" in headers_lower:
+            return True
+        cc = headers_lower.get("cache-control", "").lower()
+        if "no-store" in cc or "private" in cc:
+            return True
+        serialized = json.dumps(response_body, default=str)
+        if redact_secret_text(serialized) != serialized:
+            return True
+        return False
 
     @staticmethod
     def compute_hashes(
@@ -55,6 +83,7 @@ class CacheEngine:
         path: str,
         model: str | None,
         body: dict[str, Any] | None,
+        optimization_applied: bool = False,
     ) -> tuple[str, str, str]:
         canonical_body = json.dumps(body or {}, sort_keys=True, separators=(",", ":"), default=str)
         body_hash = hashlib.sha256(canonical_body.encode("utf-8")).hexdigest()
@@ -66,11 +95,12 @@ class CacheEngine:
             "seed": (body or {}).get("seed"),
             "tools": (body or {}).get("tools"),
             "response_format": (body or {}).get("response_format"),
+            "optimized": optimization_applied,
         }
         params_hash = hashlib.sha256(
             json.dumps(params, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
         ).hexdigest()
-        key_material = f"{scope}|{method.upper()}|{path}|{body_hash}|{params_hash}"
+        key_material = f"{scope}|{method.upper()}|{path}|{params['model'] or ''}|{body_hash}|{params_hash}"
         key_hash = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
         return key_hash, body_hash, params_hash
 
@@ -82,9 +112,12 @@ class CacheEngine:
         path: str,
         model: str | None,
         body: dict[str, Any] | None,
+        optimization_applied: bool = False,
     ) -> tuple[dict[str, Any] | None, str]:
         """Return (cached_payload, key_hash) if valid and unexpired for this scope."""
-        key_hash, _, _ = self.compute_hashes(scope, method, path, model, body)
+        key_hash, _, _ = self.compute_hashes(
+            scope, method, path, model, body, optimization_applied=optimization_applied
+        )
         res = await session.execute(
             select(CacheEntry).where(
                 CacheEntry.key_hash == key_hash,
@@ -102,9 +135,13 @@ class CacheEngine:
             if exp.tzinfo is None:
                 exp = exp.replace(tzinfo=timezone.utc)
             if exp <= now:
+                entry.invalidated_at = now
+                entry.invalidation_reason = "expired"
+                self._unlink_file(key_hash)
+                await session.flush()
                 return None, key_hash
 
-        payload_path = self._cache_dir() / f"{key_hash}.json"
+        payload_path = self._entry_path(key_hash)
         if not payload_path.exists():
             return None, key_hash
 
@@ -131,10 +168,17 @@ class CacheEngine:
         response_body: dict[str, Any],
         token_count: int | None = None,
         estimated_cost_usd: Decimal | None = None,
-    ) -> str:
-        """Persist response to disk cache and upsert CacheEntry metadata."""
+        response_headers: dict[str, str] | None = None,
+        optimization_applied: bool = False,
+    ) -> str | None:
+        """Persist response atomically if non-sensitive, enforcing max_cache_size_mb."""
+        if self.is_response_sensitive(response_headers, response_body):
+            return None
+
         settings = get_settings()
-        key_hash, body_hash, params_hash = self.compute_hashes(scope, method, path, model, body)
+        key_hash, body_hash, params_hash = self.compute_hashes(
+            scope, method, path, model, body, optimization_applied=optimization_applied
+        )
         resp_text = json.dumps(response_body, sort_keys=True, default=str)
         resp_hash = hashlib.sha256(resp_text.encode("utf-8")).hexdigest()
 
@@ -144,8 +188,10 @@ class CacheEngine:
             "token_count": token_count,
             "estimated_cost_usd": float(estimated_cost_usd) if estimated_cost_usd is not None else None,
         }
-        payload_path = self._cache_dir() / f"{key_hash}.json"
-        payload_path.write_text(json.dumps(payload), encoding="utf-8")
+        payload_path = self._entry_path(key_hash)
+        tmp_path = payload_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp_path, payload_path)
 
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(seconds=settings.storage.default_cache_ttl_seconds)
@@ -181,7 +227,56 @@ class CacheEngine:
                 )
             )
         await session.flush()
+        await self.enforce_size_limit(session)
         return key_hash
+
+    async def enforce_size_limit(self, session: AsyncSession) -> int:
+        """Evict expired then oldest entries when disk usage exceeds max_cache_size_mb."""
+        max_bytes = max(1, get_settings().storage.max_cache_size_mb) * 1024 * 1024
+        cache_dir = self._cache_dir()
+        now = datetime.now(timezone.utc)
+        evicted = 0
+
+        # Purge expired entries first
+        exp_res = await session.execute(
+            select(CacheEntry).where(CacheEntry.invalidated_at.is_(None), CacheEntry.expires_at <= now)
+        )
+        for entry in exp_res.scalars().all():
+            entry.invalidated_at = now
+            entry.invalidation_reason = "expired"
+            self._unlink_file(entry.key_hash)
+            evicted += 1
+
+        total_bytes = sum(f.stat().st_size for f in cache_dir.glob("*.json") if f.is_file())
+        if total_bytes > max_bytes:
+            oldest_res = await session.execute(
+                select(CacheEntry)
+                .where(CacheEntry.invalidated_at.is_(None))
+                .order_by(asc(CacheEntry.last_hit_at), asc(CacheEntry.created_at))
+            )
+            for entry in oldest_res.scalars().all():
+                if total_bytes <= max_bytes:
+                    break
+                try:
+                    p = self._entry_path(entry.key_hash)
+                    if p.exists():
+                        total_bytes -= p.stat().st_size
+                        p.unlink(missing_ok=True)
+                except ValueError:
+                    pass
+                entry.invalidated_at = now
+                entry.invalidation_reason = "lru_size_eviction"
+                evicted += 1
+
+        if evicted:
+            await session.flush()
+        return evicted
+
+    def _unlink_file(self, key_hash: str) -> None:
+        try:
+            self._entry_path(key_hash).unlink(missing_ok=True)
+        except ValueError:
+            pass
 
     async def invalidate(self, session: AsyncSession, key_hash: str, reason: str = "manual") -> bool:
         res = await session.execute(select(CacheEntry).where(CacheEntry.key_hash == key_hash))
@@ -190,9 +285,7 @@ class CacheEngine:
             return False
         entry.invalidated_at = datetime.now(timezone.utc)
         entry.invalidation_reason = reason
-        payload_path = self._cache_dir() / f"{key_hash}.json"
-        if payload_path.exists():
-            payload_path.unlink()
+        self._unlink_file(key_hash)
         await session.flush()
         return True
 

@@ -51,21 +51,21 @@
         }
         tbody.innerHTML = policies.map(p => `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${p.name}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 font-mono text-xs">${JSON.stringify(p.conditions)}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 font-mono text-xs">${JSON.stringify(p.candidates)}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 font-mono text-xs">${JSON.stringify(p.fallback_rules)}</td>
-                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${p.priority}</td>
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${escapeHtml(p.name)}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 font-mono text-xs">${escapeHtml(JSON.stringify(p.conditions))}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 font-mono text-xs">${escapeHtml(JSON.stringify(p.candidates))}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 font-mono text-xs">${escapeHtml(JSON.stringify(p.fallback_rules))}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${escapeHtml(p.priority)}</td>
                 <td class="px-4 py-3">
                     <label class="relative inline-flex items-center cursor-pointer">
-                        <input type="checkbox" class="sr-only peer" ${p.enabled ? 'checked' : ''} onchange="togglePolicy('${p.id}', this.checked)">
+                        <input type="checkbox" class="sr-only peer" ${p.enabled ? 'checked' : ''} onchange="togglePolicy('${escapeHtml(p.id)}', this.checked)">
                         <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
                     </label>
                 </td>
                 <td class="px-4 py-3">
                     <div class="flex items-center gap-2">
-                        <button onclick="editPolicy('${p.id}')" class="text-gray-600 hover:text-gray-700 text-sm">Edit</button>
-                        <button onclick="deletePolicy('${p.id}')" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
+                        <button onclick="editPolicy('${escapeHtml(p.id)}')" class="text-gray-600 hover:text-gray-700 text-sm">Edit</button>
+                        <button onclick="deletePolicy('${escapeHtml(p.id)}')" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
                     </div>
                 </td>
             </tr>

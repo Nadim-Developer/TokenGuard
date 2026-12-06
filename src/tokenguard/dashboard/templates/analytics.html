@@ -156,16 +156,16 @@
     }
 
     function updateCharts(s) {
-        // Requests over time (mock - would need time-series endpoint)
+        const series = Array.isArray(s.time_series) ? s.time_series : [];
         const ctx1 = document.getElementById('a-requests-chart').getContext('2d');
         if (aRequestsChart) aRequestsChart.destroy();
         aRequestsChart = new Chart(ctx1, {
             type: 'line',
             data: {
-                labels: ['00:00', '03:00', '06:00', '09:00', '12:00', '15:00', '18:00', '21:00'],
+                labels: series.length ? series.map(item => item.label) : ['No data'],
                 datasets: [{
                     label: 'Requests',
-                    data: Array(8).fill(0).map(() => Math.floor(Math.random() * 50)),
+                    data: series.length ? series.map(item => item.requests) : [0],
                     borderColor: 'rgb(14, 165, 233)',
                     backgroundColor: 'rgba(14, 165, 233, 0.1)',
                     tension: 0.4,
@@ -196,12 +196,12 @@
             options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } }
         });
 
-        // Status distribution (mock)
+        const sc = s.status_counts || {};
         const ctx4 = document.getElementById('a-status-chart').getContext('2d');
         if (aStatusChart) aStatusChart.destroy();
         aStatusChart = new Chart(ctx4, {
             type: 'pie',
-            data: { labels: ['Completed', 'Failed', 'Blocked', 'Cached'], datasets: [{ data: [s.completed_requests, s.total_requests - s.completed_requests, 0, s.cache_hits], backgroundColor: ['rgb(16,185,129)','rgb(239,68,68)','rgb(249,115,22)','rgb(14,165,233)'] }] },
+            data: { labels: ['Completed', 'Failed', 'Blocked', 'Cached'], datasets: [{ data: [sc.completed || 0, sc.failed || 0, (sc.blocked || 0) + (sc.paused || 0), sc.cached || 0], backgroundColor: ['rgb(16,185,129)','rgb(239,68,68)','rgb(249,115,22)','rgb(14,165,233)'] }] },
             options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
         });
     }
@@ -209,7 +209,7 @@
     function updateTables(s) {
         document.getElementById('a-by-provider').innerHTML = s.by_provider.map(p => `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${p.provider}</td>
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${escapeHtml(p.provider)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${formatNumber(p.requests)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(p.tokens)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatCurrency(p.cost)}</td>
@@ -218,7 +218,7 @@
 
         document.getElementById('a-by-model').innerHTML = s.by_model.map(m => `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white font-mono">${m.model}</td>
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white font-mono">${escapeHtml(m.model)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${formatNumber(m.requests)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(m.tokens)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatCurrency(m.cost)}</td>
@@ -230,13 +230,13 @@
         document.getElementById('a-protection-count').textContent = `${protection.length} events`;
         document.getElementById('a-protection-events').innerHTML = protection.map(e => `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${timeAgo(e.created_at)}</td>
-                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${e.signal_type}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(timeAgo(e.created_at))}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${escapeHtml(e.signal_type)}</td>
                 <td class="px-4 py-3">
-                    <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300">${e.action}</span>
+                    <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300">${escapeHtml(e.action)}</span>
                 </td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 max-w-xs truncate">${e.reason}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.session_tag || '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400 max-w-xs truncate">${escapeHtml(e.reason)}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(e.session_tag || '-')}</td>
             </tr>
         `).join('') || '<tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">No protection events</td></tr>';
     }

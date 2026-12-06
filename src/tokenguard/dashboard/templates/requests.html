@@ -118,23 +118,23 @@
 
         return `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${timeAgo(r.started_at)}</td>
-                <td class="px-4 py-3 text-sm font-mono text-gray-500 dark:text-gray-400">${r.correlation_id}</td>
-                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${r.selected_model || r.requested_model || '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${escapeHtml(timeAgo(r.started_at))}</td>
+                <td class="px-4 py-3 text-sm font-mono text-gray-500 dark:text-gray-400">${escapeHtml(r.correlation_id)}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${escapeHtml(r.selected_model || r.requested_model || '-')}</td>
                 <td class="px-4 py-3">
                     <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${statusClass}">
-                        ${r.status}
+                        ${escapeHtml(r.status)}
                     </span>
                 </td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(r.total_tokens || 0)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${r.estimated_cost_usd ? formatCurrency(r.estimated_cost_usd) : '-'}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${r.latency_ms ? formatDuration(r.latency_ms) : '-'}</td>
                 <td class="px-4 py-3">
-                    ${r.cache_status ? `<span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${cacheClass}">${r.cache_status}</span>` : '-'}
+                    ${r.cache_status ? `<span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${cacheClass}">${escapeHtml(r.cache_status)}</span>` : '-'}
                 </td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${r.session_tag || '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(r.session_tag || '-')}</td>
                 <td class="px-4 py-3">
-                    <button onclick="showRequestDetail('${r.correlation_id}')" class="text-primary-600 hover:text-primary-700 text-sm">Detail</button>
+                    <button onclick="showRequestDetail('${escapeHtml(r.correlation_id)}')" class="text-primary-600 hover:text-primary-700 text-sm">Detail</button>
                 </td>
             </tr>
         `;
@@ -142,31 +142,31 @@
 
     async function showRequestDetail(correlationId) {
         try {
-            const requests = await apiGet(`/requests?limit=1`);
+            const requests = await apiGet(`/requests?correlation_id=${encodeURIComponent(correlationId)}&limit=1`);
             const req = requests.find(r => r.correlation_id === correlationId);
             if (!req) throw new Error('Request not found');
 
             const modal = showModal(`
                 <div class="p-6 max-w-3xl max-h-[80vh] overflow-auto">
                     <div class="flex items-center justify-between mb-4">
-                        <h3 class="text-lg font-semibold">Request Detail: ${correlationId}</h3>
+                        <h3 class="text-lg font-semibold">Request Detail: ${escapeHtml(correlationId)}</h3>
                         <button onclick="closeModal(this.closest('.fixed'))" class="text-gray-500 hover:text-gray-700"><i class="fas fa-times text-xl"></i></button>
                     </div>
                     <div class="grid grid-cols-2 gap-4 text-sm">
-                        <div><span class="text-gray-500">Status:</span> <span class="font-medium">${req.status}</span></div>
-                        <div><span class="text-gray-500">Model:</span> <span class="font-medium font-mono">${req.selected_model || req.requested_model || '-'}</span></div>
-                        <div><span class="text-gray-500">Routing:</span> <span class="font-medium">${req.routing_decision || '-'}</span></div>
+                        <div><span class="text-gray-500">Status:</span> <span class="font-medium">${escapeHtml(req.status)}</span></div>
+                        <div><span class="text-gray-500">Model:</span> <span class="font-medium font-mono">${escapeHtml(req.selected_model || req.requested_model || '-')}</span></div>
+                        <div><span class="text-gray-500">Routing:</span> <span class="font-medium">${escapeHtml(req.routing_decision || '-')}</span></div>
                         <div><span class="text-gray-500">Tokens:</span> <span class="font-medium">${formatNumber(req.total_tokens || 0)} (in: ${req.prompt_tokens || 0}, out: ${req.completion_tokens || 0})</span></div>
                         <div><span class="text-gray-500">Cached:</span> <span class="font-medium">${req.cached_tokens || 0}</span></div>
                         <div><span class="text-gray-500">Cost:</span> <span class="font-medium">${req.estimated_cost_usd ? formatCurrency(req.estimated_cost_usd) : '-'}</span></div>
                         <div><span class="text-gray-500">Latency:</span> <span class="font-medium">${req.latency_ms ? formatDuration(req.latency_ms) : '-'}</span></div>
                         <div><span class="text-gray-500">Upstream:</span> <span class="font-medium">${req.upstream_latency_ms ? formatDuration(req.upstream_latency_ms) : '-'}</span></div>
-                        <div><span class="text-gray-500">Cache:</span> <span class="font-medium">${req.cache_status || '-'}</span></div>
-                        <div><span class="text-gray-500">Protection:</span> <span class="font-medium">${req.protection_triggered ? req.protection_action : 'None'}</span></div>
-                        <div><span class="text-gray-500">Session:</span> <span class="font-medium">${req.session_tag || '-'}</span></div>
-                        <div><span class="text-gray-500">Agent:</span> <span class="font-medium">${req.agent_tag || '-'}</span></div>
+                        <div><span class="text-gray-500">Cache:</span> <span class="font-medium">${escapeHtml(req.cache_status || '-')}</span></div>
+                        <div><span class="text-gray-500">Protection:</span> <span class="font-medium">${req.protection_triggered ? escapeHtml(req.protection_action) : 'None'}</span></div>
+                        <div><span class="text-gray-500">Session:</span> <span class="font-medium">${escapeHtml(req.session_tag || '-')}</span></div>
+                        <div><span class="text-gray-500">Agent:</span> <span class="font-medium">${escapeHtml(req.agent_tag || '-')}</span></div>
                     </div>
-                    ${req.error_message ? `<div class="mt-4 p-3 bg-red-50 dark:bg-red-900/30 rounded-lg text-red-800 dark:text-red-300 text-sm"><strong>Error:</strong> ${req.error_message}</div>` : ''}
+                    ${req.error_message ? `<div class="mt-4 p-3 bg-red-50 dark:bg-red-900/30 rounded-lg text-red-800 dark:text-red-300 text-sm"><strong>Error:</strong> ${escapeHtml(req.error_message)}</div>` : ''}
                 </div>
             `);
         } catch (error) {

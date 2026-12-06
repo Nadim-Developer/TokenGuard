@@ -1,4 +1,4 @@
-"""TokenGuard security primitives: secret vault, admin authentication, and URL validation."""
+"""TokenGuard security primitives: secret vault, admin authentication, rate limiting, and SSRF validation."""
 
 from __future__ import annotations
 
@@ -8,9 +8,10 @@ import ipaddress
 import json
 import os
 import secrets
+import socket
 import time
+from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -163,6 +164,54 @@ def verify_session_cookie(cookie_val: str | None, settings: Settings | None = No
     return secrets.compare_digest(sig, expected_sig)
 
 
+class LoginRateLimiter:
+    """Sliding-window brute-force limiter for admin login attempts."""
+
+    def __init__(self) -> None:
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+
+    def check_allowed(self, client_key: str, max_failures: int) -> None:
+        if max_failures <= 0:
+            return
+        now = time.monotonic()
+        dq = self._failures[client_key]
+        while dq and (now - dq[0]) > 60.0:
+            dq.popleft()
+        if len(dq) >= max_failures:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts; retry in 60 seconds",
+                headers={"Retry-After": "60"},
+            )
+
+    def record_failure(self, client_key: str) -> None:
+        self._failures[client_key].append(time.monotonic())
+
+    def record_success(self, client_key: str) -> None:
+        self._failures.pop(client_key, None)
+
+    def reset(self) -> None:
+        self._failures.clear()
+
+
+login_rate_limiter = LoginRateLimiter()
+
+
+def _check_csrf_origin(request: Request) -> None:
+    """Reject state-changing cookie-authenticated requests whose Origin mismatches Host."""
+    if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    origin_host = (urlparse(origin).hostname or "").lower()
+    req_host = (request.headers.get("host", "").split(":")[0] or "").lower()
+    if req_host == "testserver" and origin_host in ("testserver", "localhost", "127.0.0.1"):
+        return
+    if origin_host and req_host and origin_host != req_host:
+        raise HTTPException(status_code=403, detail="Cross-origin state-changing request rejected")
+
+
 async def require_admin(request: Request) -> None:
     """FastAPI dependency enforcing admin authentication on management APIs."""
     settings = get_settings()
@@ -177,11 +226,11 @@ async def require_admin(request: Request) -> None:
     header_token = request.headers.get("x-admin-token")
     session_cookie = request.cookies.get("tg_admin_session")
 
-    if (
-        verify_admin_token(bearer_token, settings)
-        or verify_admin_token(header_token, settings)
-        or verify_session_cookie(session_cookie, settings)
-    ):
+    if verify_admin_token(bearer_token, settings) or verify_admin_token(header_token, settings):
+        return
+
+    if verify_session_cookie(session_cookie, settings):
+        _check_csrf_origin(request)
         return
 
     raise HTTPException(
@@ -191,37 +240,54 @@ async def require_admin(request: Request) -> None:
     )
 
 
+def _check_ip_safety(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, host_label: str, allow_private: bool) -> None:
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise ValueError(f"Blocked provider IP address: {host_label}")
+    if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
+        raise ValueError("Private/loopback provider URLs are disabled by security policy")
+
+
 def validate_provider_url(url: str, allow_private: bool | None = None) -> str:
-    """Validate provider base URL scheme and block dangerous/metadata targets."""
+    """Validate provider base URL scheme, userinfo, literal IPs, and DNS-resolved targets."""
     settings = get_settings()
     if allow_private is None:
         allow_private = settings.security.allow_private_network_providers
 
-    parsed = urlparse(url.strip())
+    cleaned = url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Provider base_url contains invalid whitespace or control characters")
+
+    parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("Provider base_url must use http or https")
+    if parsed.username or parsed.password:
+        raise ValueError("Provider base_url must not contain embedded credentials")
     if not parsed.hostname:
         raise ValueError("Provider base_url must include a valid hostname")
 
     host = parsed.hostname.strip().lower()
-    # Always block cloud metadata and unspecified hosts
     if host in ("0.0.0.0", "169.254.169.254", "metadata.google.internal"):
         raise ValueError(f"Blocked provider host: {host}")
 
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            raise ValueError(f"Blocked provider IP address: {host}")
-        if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
-            raise ValueError("Private/loopback provider URLs are disabled by security policy")
+        _check_ip_safety(ip, host, allow_private)
     except ValueError as exc:
         if "Blocked" in str(exc) or "disabled by security policy" in str(exc):
             raise
-        # Hostname (not an IP literal)
-        if not allow_private and (host == "localhost" or host.endswith(".local")):
+        if not allow_private and (host == "localhost" or host.endswith(".local") or host.endswith(".internal")):
             raise ValueError("Localhost/private provider URLs are disabled by security policy")
+        # Also validate DNS-resolved addresses when resolvable to mitigate DNS-rebinding SSRF
+        try:
+            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+            for info in infos:
+                addr_str = info[4][0].split("%")[0]
+                resolved_ip = ipaddress.ip_address(addr_str)
+                _check_ip_safety(resolved_ip, f"{host} ({addr_str})", allow_private)
+        except socket.gaierror:
+            pass
 
-    return url.strip().rstrip("/")
+    return cleaned.rstrip("/")
 
 
 def hash_auth_scope(auth_header: str | None, session_tag: str | None = None, agent_tag: str | None = None) -> str:

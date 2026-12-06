@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from tokenguard.config.settings import get_settings
-from tokenguard.core.security import get_vault, redact_secret_text
+from tokenguard.core.security import get_vault, redact_secret_text, validate_provider_url
 from tokenguard.storage.models import Model, Provider
 
 
@@ -142,10 +142,12 @@ class ProviderAdapter(ABC):
             )
             timeout = httpx.Timeout(effective_timeout)
             limits = httpx.Limits(max_connections=10, max_keepalive_connections=5)
+            target_url = validate_provider_url(self.provider.base_url or self.default_base_url)
             self._client = httpx.AsyncClient(
-                base_url=self.provider.base_url or self.default_base_url,
+                base_url=target_url,
                 timeout=timeout,
                 limits=limits,
+                follow_redirects=False,
                 headers=self._get_default_headers(),
             )
         return self._client

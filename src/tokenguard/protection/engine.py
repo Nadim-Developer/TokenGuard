@@ -1,4 +1,4 @@
-"""Agent protection engine: loop detection, frequency/token/budget guards, and circuit stop."""
+"""Agent protection engine: loop, frequency, retry, volume, request/token/budget, and duration guards."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -36,15 +37,16 @@ class ProtectionDecision:
 
 
 class ProtectionEngine:
-    """Sliding-window loop, frequency, volume, and budget protection engine."""
+    """Sliding-window loop, frequency, retry, volume, duration, and budget protection engine."""
 
     def __init__(self) -> None:
-        # scope -> deque of (timestamp, request_hash)
         self._recent_requests: dict[str, deque[tuple[float, str]]] = defaultdict(lambda: deque(maxlen=500))
+        self._recent_retries: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=200))
         self._emergency_stop_override: bool | None = None
 
     def reset_runtime_state(self) -> None:
         self._recent_requests.clear()
+        self._recent_retries.clear()
         self._emergency_stop_override = None
 
     async def is_emergency_stopped(self, session: AsyncSession) -> bool:
@@ -102,6 +104,53 @@ class ProtectionEngine:
             )
         await session.flush()
 
+    async def record_retry(
+        self,
+        session: AsyncSession,
+        scope: str,
+        session_tag: str | None,
+        agent_tag: str | None,
+        request_id: str | None,
+    ) -> ProtectionDecision | None:
+        """Track upstream retries in a 60s window and fire 'retry' rule if threshold exceeded."""
+        now = time.monotonic()
+        bucket = session_tag or scope
+        dq = self._recent_retries[bucket]
+        while dq and (now - dq[0]) > 60.0:
+            dq.popleft()
+        dq.append(now)
+
+        rules = await self.list_rules(session)
+        for rule in rules:
+            if rule.get("enabled", True) and rule.get("signal_type") == "retry":
+                threshold = float(rule.get("threshold", 0))
+                if threshold > 0 and len(dq) >= threshold:
+                    action = self._parse_action(rule.get("action", "warn"))
+                    reason = f"Retry storm detected ({len(dq)} >= {threshold})"
+                    event = await self._record_event(
+                        session=session,
+                        request_id=request_id,
+                        session_tag=session_tag,
+                        agent_tag=agent_tag,
+                        signal_type="retry",
+                        threshold_value=threshold,
+                        actual_value=float(len(dq)),
+                        action=action,
+                        reason=reason,
+                        details={"rule_id": rule.get("id")},
+                    )
+                    return ProtectionDecision(
+                        triggered=True,
+                        allowed=action in (ProtectionAction.OBSERVE, ProtectionAction.WARN),
+                        action=action,
+                        signal_type="retry",
+                        threshold_value=threshold,
+                        actual_value=float(len(dq)),
+                        reason=reason,
+                        event_id=event.id,
+                    )
+        return None
+
     async def evaluate_request(
         self,
         session: AsyncSession,
@@ -114,7 +163,7 @@ class ProtectionEngine:
         agent_tag: str | None,
         request_id: str | None,
     ) -> ProtectionDecision:
-        """Check emergency stop, session budget, and configured protection rules."""
+        """Check emergency stop, session budget/duration, and configured protection rules."""
         if await self.is_emergency_stopped(session):
             event = await self._record_event(
                 session=session,
@@ -139,52 +188,64 @@ class ProtectionEngine:
                 event_id=event.id,
             )
 
-        now = time.monotonic()
+        now_mono = time.monotonic()
         req_sig = hashlib.sha256(
             json.dumps({"m": method, "p": path, "b": body or {}}, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
         bucket_key = session_tag or scope
         history = self._recent_requests[bucket_key]
-        # Prune entries older than 60s
-        while history and (now - history[0][0]) > 60.0:
+        while history and (now_mono - history[0][0]) > 60.0:
             history.popleft()
-        history.append((now, req_sig))
+        history.append((now_mono, req_sig))
 
         repeat_count = sum(1 for _, sig in history if sig == req_sig)
         freq_count = len(history)
+        retry_count = len(self._recent_retries.get(bucket_key, ()))
 
-        # Check session budget if AgentSession exists
         agent_session: AgentSession | None = None
+        session_duration_sec = 0.0
+        session_total_requests = 0
+        session_total_tokens = 0
         if session_tag:
             res = await session.execute(select(AgentSession).where(AgentSession.session_tag == session_tag))
             agent_session = res.scalar_one_or_none()
-            if agent_session and agent_session.budget_limit_usd is not None:
-                spent = Decimal(str(agent_session.total_estimated_cost_usd or 0))
-                limit = Decimal(str(agent_session.budget_limit_usd))
-                if spent >= limit:
-                    agent_session.budget_exceeded = True
-                    event = await self._record_event(
-                        session=session,
-                        request_id=request_id,
-                        session_tag=session_tag,
-                        agent_tag=agent_tag,
-                        signal_type="budget",
-                        threshold_value=float(limit),
-                        actual_value=float(spent),
-                        action=ProtectionAction.BLOCK,
-                        reason=f"Session budget exceeded ({spent} >= {limit} USD)",
-                        details={"session_tag": session_tag},
-                    )
-                    return ProtectionDecision(
-                        triggered=True,
-                        allowed=False,
-                        action=ProtectionAction.BLOCK,
-                        signal_type="budget",
-                        threshold_value=float(limit),
-                        actual_value=float(spent),
-                        reason=event.reason,
-                        event_id=event.id,
-                    )
+            if agent_session:
+                if agent_session.started_at is not None:
+                    started = agent_session.started_at
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    session_duration_sec = max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
+                session_total_requests = int(agent_session.total_requests or 0)
+                session_total_tokens = int(
+                    (agent_session.total_prompt_tokens or 0) + (agent_session.total_completion_tokens or 0)
+                )
+                if agent_session.budget_limit_usd is not None:
+                    spent = Decimal(str(agent_session.total_estimated_cost_usd or 0))
+                    limit = Decimal(str(agent_session.budget_limit_usd))
+                    if spent >= limit:
+                        agent_session.budget_exceeded = True
+                        event = await self._record_event(
+                            session=session,
+                            request_id=request_id,
+                            session_tag=session_tag,
+                            agent_tag=agent_tag,
+                            signal_type="budget",
+                            threshold_value=float(limit),
+                            actual_value=float(spent),
+                            action=ProtectionAction.BLOCK,
+                            reason=f"Session budget exceeded ({spent} >= {limit} USD)",
+                            details={"session_tag": session_tag},
+                        )
+                        return ProtectionDecision(
+                            triggered=True,
+                            allowed=False,
+                            action=ProtectionAction.BLOCK,
+                            signal_type="budget",
+                            threshold_value=float(limit),
+                            actual_value=float(spent),
+                            reason=event.reason,
+                            event_id=event.id,
+                        )
 
         rules = await self.list_rules(session)
         for rule in rules:
@@ -192,21 +253,25 @@ class ProtectionEngine:
                 continue
             signal = rule.get("signal_type")
             threshold = float(rule.get("threshold", 0))
-            action_str = rule.get("action", "warn")
-            try:
-                action = ProtectionAction(action_str)
-            except ValueError:
-                action = ProtectionAction.WARN
+            action = self._parse_action(rule.get("action", "warn"))
 
             actual = 0.0
             if signal == "loop":
                 actual = float(repeat_count)
             elif signal == "frequency":
                 actual = float(freq_count)
+            elif signal == "retry":
+                actual = float(retry_count)
             elif signal == "token_volume":
                 actual = float(estimated_tokens)
             elif signal == "budget" and agent_session is not None:
                 actual = float(agent_session.total_estimated_cost_usd or 0)
+            elif signal == "max_requests" and agent_session is not None:
+                actual = float(session_total_requests)
+            elif signal == "max_tokens" and agent_session is not None:
+                actual = float(session_total_tokens + estimated_tokens)
+            elif signal == "max_duration" and agent_session is not None:
+                actual = float(session_duration_sec)
             else:
                 continue
 
@@ -239,6 +304,13 @@ class ProtectionEngine:
                 )
 
         return ProtectionDecision()
+
+    @staticmethod
+    def _parse_action(action_str: str) -> ProtectionAction:
+        try:
+            return ProtectionAction(action_str)
+        except ValueError:
+            return ProtectionAction.WARN
 
     async def _record_event(
         self,

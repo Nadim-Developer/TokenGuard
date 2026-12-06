@@ -137,16 +137,16 @@
     }
 
     function updateCharts(summary) {
-        // Requests chart (mock time series for now)
+        const series = Array.isArray(summary.time_series) ? summary.time_series : [];
         const ctx1 = document.getElementById('requests-chart').getContext('2d');
         if (requestsChart) requestsChart.destroy();
         requestsChart = new Chart(ctx1, {
             type: 'line',
             data: {
-                labels: ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'],
+                labels: series.length ? series.map(s => s.label) : ['No data'],
                 datasets: [{
                     label: 'Requests',
-                    data: [12, 19, 35, 28, 42, 31],
+                    data: series.length ? series.map(s => s.requests) : [0],
                     borderColor: 'rgb(14, 165, 233)',
                     backgroundColor: 'rgba(14, 165, 233, 0.1)',
                     tension: 0.4,
@@ -237,20 +237,20 @@
         }
         tbody.innerHTML = requests.map(r => `
             <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
-                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${timeAgo(r.started_at)}</td>
-                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${r.selected_model || r.requested_model || '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${escapeHtml(timeAgo(r.started_at))}</td>
+                <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${escapeHtml(r.selected_model || r.requested_model || '-')}</td>
                 <td class="px-4 py-3">
                     <span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium
                         ${r.status === 'completed' ? 'bg-green-100 text-green-800' :
                           r.status === 'failed' ? 'bg-red-100 text-red-800' :
                           r.status === 'blocked' ? 'bg-orange-100 text-orange-800' :
                           'bg-gray-100 text-gray-800'}">
-                        ${r.status}
+                        ${escapeHtml(r.status)}
                     </span>
                 </td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">${formatNumber(r.total_tokens || 0)}</td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${r.latency_ms ? formatDuration(r.latency_ms) : '-'}</td>
-                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${r.session_tag || '-'}</td>
+                <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(r.session_tag || '-')}</td>
             </tr>
         `).join('');
     }

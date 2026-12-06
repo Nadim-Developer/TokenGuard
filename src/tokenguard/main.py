@@ -14,6 +14,7 @@ from tokenguard.core.logging import get_logger, setup_logging
 from tokenguard.proxy.middleware import (
     ConcurrencyLimitMiddleware,
     CorrelationIdMiddleware,
+    RateLimitMiddleware,
     RequestLoggingMiddleware,
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
@@ -62,12 +63,13 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if settings.environment != "production" else None,
     )
 
-    # CORS
+    # CORS (never allow credentials with wildcard origins)
     if settings.proxy.enable_cors:
+        allow_creds = "*" not in settings.proxy.cors_origins
         app.add_middleware(
             CORSMiddleware,
             allow_origins=settings.proxy.cors_origins,
-            allow_credentials=True,
+            allow_credentials=allow_creds,
             allow_methods=["*"],
             allow_headers=["*"],
         )
@@ -77,6 +79,8 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestLoggingMiddleware)
     app.add_middleware(CorrelationIdMiddleware, header_name=settings.proxy.correlation_header)
     app.add_middleware(RequestSizeLimitMiddleware, max_size_mb=settings.proxy.max_request_size_mb)
+    if settings.proxy.rate_limit_per_minute > 0:
+        app.add_middleware(RateLimitMiddleware, requests_per_minute=settings.proxy.rate_limit_per_minute)
     app.add_middleware(ConcurrencyLimitMiddleware, max_concurrent=settings.proxy.max_concurrent_requests)
 
     # Health check

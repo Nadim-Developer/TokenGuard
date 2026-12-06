@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import defaultdict, deque
 from typing import Callable
 
 from fastapi import Request, Response
@@ -246,3 +247,55 @@ class ConcurrencyLimitMiddleware:
         finally:
             async with self._lock:
                 self._active -= 1
+
+
+class RateLimitMiddleware:
+    """ASGI sliding-window per-client IP rate limiter for proxy endpoints."""
+
+    def __init__(self, app: ASGIApp, requests_per_minute: int = 120) -> None:
+        self.app = app
+        self.requests_per_minute = max(0, requests_per_minute)
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = asyncio.Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or self.requests_per_minute <= 0:
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if not path.startswith("/v1/"):
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_ip = client[0] if client else "unknown"
+        now = time.monotonic()
+
+        async with self._lock:
+            dq = self._hits[client_ip]
+            while dq and (now - dq[0]) > 60.0:
+                dq.popleft()
+            if len(dq) >= self.requests_per_minute:
+                body = json.dumps(
+                    {
+                        "error": "Rate limit exceeded",
+                        "requests_per_minute": self.requests_per_minute,
+                    }
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 429,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"retry-after", b"60"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+                return
+            dq.append(now)
+
+        await self.app(scope, receive, send)

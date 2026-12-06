@@ -73,6 +73,7 @@ python run.py admin-token
 python run.py init-db          # Create SQLite tables
 python run.py serve            # Start FastAPI proxy + dashboard server
 python run.py admin-token      # Print local admin token for dashboard/API auth
+python run.py backup-db        # Create an online SQLite backup in data/backups/
 python run.py dashboard        # Start standalone dashboard server
 python run.py config           # Print resolved configuration
 python run.py doctor           # Check proxy and dashboard health
@@ -142,6 +143,17 @@ TokenGuard/
 ├── pyproject.toml     # Dependencies & tooling config
 └── run.py             # CLI launcher
 ```
+
+## Documentation & Reports
+
+- [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) — Hermes, OpenClaw, OpenAI SDK, and custom agent setup
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — Windows 11/AppLocker, SQLAlchemy 1.4, auth, and streaming troubleshooting
+- [AUDIT_REPORT.md](AUDIT_REPORT.md) — Full engineering audit & P0–P3 classification
+- [SECURITY_AUDIT.md](SECURITY_AUDIT.md) — Security review & verified mitigations
+- [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) — Module-by-module implementation & verification status
+- [TEST_RESULTS.md](TEST_RESULTS.md) — Executed `pytest`, Alembic, and live server verification results
+- [CHANGELOG.md](CHANGELOG.md) — Versioned engineering changes
+- [REMAINING_ROADMAP.md](REMAINING_ROADMAP.md) — Deferred enhancements
 
 ## Contributing
 

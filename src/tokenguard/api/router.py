@@ -26,17 +26,18 @@ from tokenguard.core.logging import get_logger
 from tokenguard.core.security import (
     create_session_cookie,
     get_vault,
+    login_rate_limiter,
     redact_secret_text,
     require_admin,
     validate_provider_url,
     verify_admin_token,
     verify_session_cookie,
 )
-from tokenguard.hitl.manager import hitl_manager
+from tokenguard.hitl.manager import HITLConflictError, HITLExpiredError, HITLOwnershipError, hitl_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import adapter_registry
 from tokenguard.providers.openai_compatible import CustomOpenAIAdapter  # noqa: F401
-from tokenguard.storage.database import get_db
+from tokenguard.storage.database import backup_database, get_db
 from tokenguard.storage.models import (
     AgentSession,
     CacheEntry,
@@ -67,11 +68,15 @@ class AdminLoginRequest(BaseModel):
 
 
 @router.post("/auth/login")
-async def admin_login(data: AdminLoginRequest, response: Response) -> dict[str, Any]:
-    """Authenticate dashboard session via HttpOnly cookie."""
+async def admin_login(data: AdminLoginRequest, request: Request, response: Response) -> dict[str, Any]:
+    """Authenticate dashboard session via HttpOnly cookie with brute-force rate limiting."""
     settings = get_settings()
+    client_ip = request.client.host if request.client else "unknown"
+    login_rate_limiter.check_allowed(client_ip, settings.security.auth_max_failures_per_minute)
     if not verify_admin_token(data.token, settings):
+        login_rate_limiter.record_failure(client_ip)
         raise HTTPException(status_code=401, detail="Invalid admin token")
+    login_rate_limiter.record_success(client_ip)
     cookie_val = create_session_cookie(settings)
     response.set_cookie(
         key="tg_admin_session",
@@ -251,6 +256,8 @@ class ProtectionRuleUpdate(BaseModel):
 class HITLEventResolveRequest(BaseModel):
     decision: str
     resolved_by: str = "admin"
+    expected_session_tag: str | None = None
+    ttl_seconds: int = 3600
 
 
 class CacheInvalidateRequest(BaseModel):
@@ -589,9 +596,12 @@ async def list_requests(
     status: str | None = Query(None),
     session_tag: str | None = Query(None),
     model: str | None = Query(None),
+    correlation_id: str | None = Query(None),
     session: AsyncSession = Depends(get_db),
 ) -> list[RequestRecordResponse]:
     query = select(RequestRecord).order_by(desc(RequestRecord.started_at))
+    if correlation_id:
+        query = query.where(RequestRecord.correlation_id == correlation_id)
     if status:
         try:
             query = query.where(RequestRecord.status == RequestStatus(status))
@@ -725,6 +735,27 @@ async def get_analytics_summary(
         for row in model_result
     ]
 
+    status_rows = await session.execute(
+        select(RequestRecord.status, func.count(RequestRecord.id))
+        .where(RequestRecord.started_at >= since)
+        .group_by(RequestRecord.status)
+    )
+    status_counts = {
+        (st.value if hasattr(st, "value") else str(st)): cnt
+        for st, cnt in status_rows
+    }
+
+    hourly_rows = await session.execute(
+        select(RequestRecord.started_at)
+        .where(RequestRecord.started_at >= since)
+        .order_by(RequestRecord.started_at)
+    )
+    hourly_buckets: dict[str, int] = {}
+    for (ts,) in hourly_rows:
+        if ts is not None:
+            label = ts.strftime("%H:00")
+            hourly_buckets[label] = hourly_buckets.get(label, 0) + 1
+
     return {
         "time_window_hours": hours,
         "total_requests": total_requests,
@@ -739,6 +770,8 @@ async def get_analytics_summary(
         "protection_events": protection_events,
         "by_provider": by_provider,
         "by_model": by_model,
+        "status_counts": status_counts,
+        "time_series": [{"label": k, "requests": v} for k, v in hourly_buckets.items()],
     }
 
 
@@ -828,6 +861,28 @@ async def list_protection_events(
     ]
 
 
+@admin_router.get("/protection/pending")
+async def list_pending_hitl(
+    limit: int = Query(50, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    pending = await hitl_manager.list_pending(session, limit=limit)
+    await session.commit()
+    return [
+        {
+            "id": e.id,
+            "request_id": e.request_id,
+            "session_tag": e.session_tag,
+            "agent_tag": e.agent_tag,
+            "signal_type": e.signal_type,
+            "action": e.action.value,
+            "reason": e.reason,
+            "created_at": e.created_at.isoformat(),
+        }
+        for e in pending
+    ]
+
+
 @admin_router.post("/protection/events/{event_id}/resolve")
 async def resolve_protection_event(
     event_id: str,
@@ -835,7 +890,21 @@ async def resolve_protection_event(
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        resolved = await hitl_manager.resolve_event(session, event_id, data.decision, data.resolved_by)
+        resolved = await hitl_manager.resolve_event(
+            session,
+            event_id,
+            data.decision,
+            data.resolved_by,
+            expected_session_tag=data.expected_session_tag,
+            ttl_seconds=data.ttl_seconds,
+        )
+    except HITLConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HITLExpiredError as exc:
+        await session.commit()
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except HITLOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not resolved:
@@ -1129,6 +1198,13 @@ async def export_admin_data(session: AsyncSession = Depends(get_db)) -> dict[str
     }
     export_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return {"exported": True, "file": export_path.name}
+
+
+@admin_router.post("/admin/backup")
+async def backup_admin_db() -> dict[str, Any]:
+    """Create a consistent SQLite backup file in data/backups."""
+    backup_path = await backup_database()
+    return {"backed_up": True, "file": backup_path.name}
 
 
 @admin_router.post("/admin/delete-all-data")

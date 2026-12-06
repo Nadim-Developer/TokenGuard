@@ -37,12 +37,17 @@ class AnalyticsEngine:
         session_tag: str | None = None,
         cache_hit: bool = False,
         quality: str = "observed",
+        observed_cost_usd: float | Decimal | None = None,
     ) -> Decimal:
-        """Compute cost, insert UsageEstimate, and update AgentSession totals."""
+        """Compute or record provider-reported cost, insert UsageEstimate, and update AgentSession."""
         input_price, output_price, source = await self._resolve_pricing(session, provider_id, model_name)
-        in_cost = (Decimal(prompt_tokens) / Decimal(1_000_000)) * input_price
-        out_cost = (Decimal(completion_tokens) / Decimal(1_000_000)) * output_price
-        total_cost = (in_cost + out_cost).quantize(Decimal("0.000001"))
+        if observed_cost_usd is not None:
+            total_cost = Decimal(str(observed_cost_usd)).quantize(Decimal("0.000001"))
+            source = "provider_reported"
+        else:
+            in_cost = (Decimal(prompt_tokens) / Decimal(1_000_000)) * input_price
+            out_cost = (Decimal(completion_tokens) / Decimal(1_000_000)) * output_price
+            total_cost = (in_cost + out_cost).quantize(Decimal("0.000001"))
 
         session.add(
             UsageEstimate(
