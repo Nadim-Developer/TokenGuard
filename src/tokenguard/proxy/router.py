@@ -20,9 +20,11 @@ from tokenguard.analytics.engine import analytics_engine
 from tokenguard.cache.engine import cache_engine
 from tokenguard.cache.semantic import semantic_cache
 from tokenguard.config.settings import get_settings
+from tokenguard.core.alerts import alert_manager
 from tokenguard.core.context import get_request_context
 from tokenguard.core.logging import get_logger
-from tokenguard.core.security import SecretVaultError, hash_auth_scope, redact_secret_text
+from tokenguard.core.observability import metrics_registry, start_trace_span
+from tokenguard.core.security import SecretVaultError, hash_auth_scope, redact_secret_text, sanitize_log_text
 from tokenguard.hitl.manager import hitl_manager
 from tokenguard.optimization.engine import estimate_tokens, optimization_engine
 from tokenguard.protection.engine import protection_engine
@@ -33,6 +35,7 @@ from tokenguard.storage.database import get_db, get_session
 from tokenguard.storage.models import (
     CacheStatus,
     Model,
+    ProtectionAction,
     RequestRecord,
     RequestStatus,
     RoutingDecision,
@@ -252,10 +255,44 @@ async def proxy_request(
             media_type="application/json",
         )
 
-    auth_scope = hash_auth_scope(authorization, ctx.session_tag, ctx.agent_tag)
+    auth_scope = hash_auth_scope(
+        authorization,
+        ctx.session_tag,
+        ctx.agent_tag,
+        tenant_id=sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64),
+    )
+    tenant_id = sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64) or "default"
+    req_meta = dict(request_record.request_metadata or {})
+    req_meta["tenant_id"] = tenant_id
+    request_record.request_metadata = req_meta
     est_tokens = estimate_tokens(body, requested_model)
 
-    # 1. Agent Protection Engine
+    # 1. Agent Protection Engine + Scoped Budget Quotas
+    quota_eval = await alert_manager.evaluate_quotas(
+        session=session,
+        agent_tag=ctx.agent_tag,
+        session_tag=ctx.session_tag,
+        tenant_id=tenant_id,
+    )
+    if quota_eval["blocked"]:
+        request_record.protection_triggered = True
+        request_record.protection_action = ProtectionAction.BLOCK
+        request_record.status = RequestStatus.BLOCKED
+        request_record.error_code = "BUDGET_QUOTA_EXCEEDED"
+        request_record.error_message = str(quota_eval["reason"] or "Budget quota exceeded")
+        request_record.completed_at = datetime.now(UTC)
+        request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+        metrics_registry.record_protection("block")
+        metrics_registry.record_request(
+            request.method, 403, None, requested_model, (request_record.latency_ms or 0) / 1000.0
+        )
+        await session.commit()
+        return Response(
+            content=json.dumps({"error": {"message": request_record.error_message, "type": "budget_error"}}),
+            status_code=403,
+            media_type="application/json",
+        )
+
     protection = await protection_engine.evaluate_request(
         session=session,
         scope=auth_scope,
@@ -384,6 +421,15 @@ async def proxy_request(
                 cache_hit=True,
                 quality="cached",
             )
+            metrics_registry.record_cache_hit("exact")
+            metrics_registry.record_tokens(requested_model, 0, 0, cached_tokens)
+            metrics_registry.record_request(
+                request.method,
+                cached_payload.get("status_code", 200),
+                "cache",
+                requested_model,
+                (request_record.latency_ms or 0) / 1000.0,
+            )
             await session.commit()
             return Response(
                 content=json.dumps(cached_payload["body"]),
@@ -417,6 +463,15 @@ async def proxy_request(
                     session_tag=ctx.session_tag,
                     cache_hit=True,
                     quality="semantic_cached",
+                )
+                metrics_registry.record_cache_hit("semantic")
+                metrics_registry.record_tokens(requested_model, 0, 0, sem_tokens)
+                metrics_registry.record_request(
+                    request.method,
+                    sem_payload.get("status_code", 200),
+                    "semantic_cache",
+                    requested_model,
+                    (request_record.latency_ms or 0) / 1000.0,
                 )
                 await session.commit()
                 return Response(
@@ -501,7 +556,13 @@ async def proxy_request(
         )
 
         try:
-            provider_response = await adapter.forward_request(provider_request)
+            with start_trace_span(
+                "tokenguard.proxy.forward",
+                correlation_id=ctx.correlation_id,
+                provider=provider.name,
+                model=request_record.selected_model,
+            ):
+                provider_response = await adapter.forward_request(provider_request)
 
             # Streaming path: fall back on 5xx if another candidate exists, otherwise stream cleanly
             if provider_response.stream is not None:
@@ -610,6 +671,15 @@ async def proxy_request(
                                     quality=quality,
                                 )
                                 rec.estimated_cost_usd = cost
+                                metrics_registry.record_tokens(sel_model, p_tok, c_tok, acc.cached_tokens or 0)
+                                metrics_registry.record_cost(prov_id, float(cost))
+                                metrics_registry.record_request(
+                                    req_obj.method,
+                                    200 if not (stream_failed or disconnected) else 500,
+                                    prov_id,
+                                    sel_model,
+                                    (rec.latency_ms or 0) / 1000.0,
+                                )
 
                 return StreamingResponse(
                     stream_generator(),
@@ -704,6 +774,22 @@ async def proxy_request(
                 request_record.error_message = redact_secret_text(json.dumps(provider_response.body or {}))
 
             await session.commit()
+            metrics_registry.record_request(
+                request.method,
+                provider_response.status_code,
+                provider.name,
+                request_record.selected_model,
+                (request_record.latency_ms or 0) / 1000.0,
+            )
+            if provider_response.status_code < _HTTP_BAD_REQUEST:
+                metrics_registry.record_tokens(
+                    request_record.selected_model,
+                    p_tokens or 0,
+                    c_tokens or 0,
+                    provider_response.cached_tokens or 0,
+                )
+                metrics_registry.record_cost(provider.name, float(request_record.estimated_cost_usd or 0))
+            metrics_registry.set_provider_health(provider.name, provider_response.status_code < _HTTP_SERVER_ERROR)
             resp_headers = dict(provider_response.headers)
             if cacheable:
                 resp_headers["X-TokenGuard-Cache"] = "MISS"
@@ -726,6 +812,7 @@ async def proxy_request(
             continue
         except Exception as exc:
             await adapter.close()
+            metrics_registry.record_retry(provider.name)
             last_error_code = type(exc).__name__
             last_error = redact_secret_text(str(exc))
             await protection_engine.record_retry(

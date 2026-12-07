@@ -6,13 +6,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from tokenguard.config.settings import get_settings
 from tokenguard.core.logging import get_logger, setup_logging
+from tokenguard.core.observability import metrics_registry
+from tokenguard.core.security import require_admin
 from tokenguard.hitl.manager import hitl_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import circuit_breaker
@@ -113,6 +115,17 @@ def create_app() -> FastAPI:
     @app.get("/health/live")
     async def liveness_check() -> dict[str, Any]:
         return {"status": "alive"}
+
+    @app.get("/metrics")
+    async def prometheus_metrics(request: Request) -> Response:
+        if not settings.observability.metrics_enabled:
+            return Response(status_code=404, content="Metrics disabled")
+        if settings.observability.metrics_auth_required:
+            await require_admin(request)
+        return Response(
+            content=metrics_registry.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     # Global exception handler
     @app.exception_handler(Exception)

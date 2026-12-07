@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -14,9 +15,10 @@ import socket
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -262,50 +264,87 @@ def revoke_session_cookie(cookie_val: str | None) -> None:
             _revoked_nonces.add(parts[2])
 
 
-def create_session_cookie(settings: Settings | None = None, ttl_seconds: int | None = None) -> str:
-    """Create a short-lived HMAC-signed admin session cookie bound to the active session epoch."""
+def _encode_principal_meta(subject: str, role: str, tenant_id: str) -> str:
+    raw = json.dumps({"s": subject[:100], "r": role, "t": tenant_id[:64]}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_principal_meta(meta_b64: str) -> tuple[str, Literal["admin", "operator", "viewer"], str] | None:
+    try:
+        raw = base64.urlsafe_b64decode(meta_b64.encode("ascii"))
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            return None
+        role_val = parsed.get("r", "viewer")
+        role: Literal["admin", "operator", "viewer"] = (
+            role_val if role_val in ("admin", "operator", "viewer") else "viewer"
+        )
+        return str(parsed.get("s", "admin")), role, str(parsed.get("t", "default"))
+    except (ValueError, json.JSONDecodeError):
+        return None
+
+
+def create_session_cookie(
+    settings: Settings | None = None,
+    ttl_seconds: int | None = None,
+    subject: str = "admin",
+    role: Literal["admin", "operator", "viewer"] = "admin",
+    tenant_id: str = "default",
+) -> str:
+    """Create a short-lived HMAC-signed session cookie bound to active session epoch and principal metadata."""
     cfg = settings or get_settings()
     expected = get_admin_token(cfg)
     effective_ttl = ttl_seconds if ttl_seconds is not None else cfg.security.session_ttl_seconds
     expires = int(time.time()) + effective_ttl
     epoch = get_session_epoch(cfg)
     nonce = secrets.token_hex(12)
-    payload = f"{expires}:{epoch}:{nonce}"
+    meta = _encode_principal_meta(subject, role, tenant_id)
+    payload = f"{expires}:{epoch}:{nonce}:{meta}"
     sig = hmac.new(expected.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}:{sig}"
 
 
-_COOKIE_PARTS = 4
+_COOKIE_PARTS = 5
 _WINDOW_SECONDS = 60.0
 _MIN_PRINTABLE_ORD = 32
 
 
-def verify_session_cookie(cookie_val: str | None, settings: Settings | None = None) -> bool:
-    """Verify HMAC signature, epoch, revocation state, and expiry of an admin session cookie."""
+def extract_session_principal(
+    cookie_val: str | None,
+    settings: Settings | None = None,
+) -> tuple[str, Literal["admin", "operator", "viewer"], str] | None:
+    """Verify HMAC signature, epoch, revocation, and expiry; return (subject, role, tenant_id) or None."""
     if not cookie_val:
-        return False
+        return None
     parts = cookie_val.split(":")
     if len(parts) != _COOKIE_PARTS:
-        return False
-    expires_str, epoch, nonce, sig = parts
+        return None
+    expires_str, epoch, nonce, meta_b64, sig = parts
     try:
         expires = int(expires_str)
     except ValueError:
-        return False
+        return None
     if expires < int(time.time()):
-        return False
+        return None
 
     cfg = settings or get_settings()
     if not secrets.compare_digest(epoch, get_session_epoch(cfg)):
-        return False
+        return None
     with _revoked_lock:
         if nonce in _revoked_nonces:
-            return False
+            return None
 
     expected = get_admin_token(cfg)
-    payload = f"{expires_str}:{epoch}:{nonce}"
+    payload = f"{expires_str}:{epoch}:{nonce}:{meta_b64}"
     expected_sig = hmac.new(expected.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return secrets.compare_digest(sig, expected_sig)
+    if not secrets.compare_digest(sig, expected_sig):
+        return None
+    return _decode_principal_meta(meta_b64)
+
+
+def verify_session_cookie(cookie_val: str | None, settings: Settings | None = None) -> bool:
+    """Verify HMAC signature, epoch, revocation state, and expiry of an admin session cookie."""
+    return extract_session_principal(cookie_val, settings) is not None
 
 
 class LoginRateLimiter:
@@ -462,7 +501,9 @@ class Principal:
 
 
 async def require_admin(request: Request) -> None:
-    """FastAPI dependency enforcing admin authentication on management APIs."""
+    """FastAPI dependency authenticating admin, RBAC, or signed cookie callers."""
+    from tokenguard.core.rbac import verify_rbac_token
+
     settings = get_settings()
     if not settings.security.require_admin_auth:
         request.state.principal = Principal(subject="anonymous-dev", role="admin", auth_method="disabled")
@@ -476,14 +517,24 @@ async def require_admin(request: Request) -> None:
     header_token = request.headers.get("x-admin-token")
     session_cookie = request.cookies.get("tg_admin_session")
 
-    # Bearer / header-token clients are immune to ambient cookie CSRF
+    # Legacy global admin token -> full admin principal
     if verify_admin_token(bearer_token, settings) or verify_admin_token(header_token, settings):
-        request.state.principal = Principal(subject="admin", role="admin", auth_method="token")
+        request.state.principal = Principal(subject="admin", role="admin", tenant_id="default", auth_method="token")
         return
 
-    if verify_session_cookie(session_cookie, settings):
+    # Scoped RBAC API tokens -> exact role & tenant isolation
+    rbac_match = verify_rbac_token(bearer_token, settings) or verify_rbac_token(header_token, settings)
+    if rbac_match is not None:
+        subj, role, tenant = rbac_match
+        request.state.principal = Principal(subject=subj, role=role, tenant_id=tenant, auth_method="rbac_token")
+        return
+
+    # Cookie session -> CSRF origin check + principal extraction
+    cookie_principal = extract_session_principal(session_cookie, settings)
+    if cookie_principal is not None:
         _check_csrf_origin(request, settings)
-        request.state.principal = Principal(subject="admin", role="admin", auth_method="cookie")
+        subj, role, tenant = cookie_principal
+        request.state.principal = Principal(subject=subj, role=role, tenant_id=tenant, auth_method="cookie")
         return
 
     raise HTTPException(
@@ -491,6 +542,32 @@ async def require_admin(request: Request) -> None:
         detail="Unauthorized: valid admin token required",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def get_current_principal(request: Request) -> Principal:
+    """Return authenticated Principal stored by require_admin/require_role."""
+    principal = getattr(request.state, "principal", None)
+    if isinstance(principal, Principal):
+        return principal
+    return Principal()
+
+
+def require_role(min_role: Literal["viewer", "operator", "admin"]) -> Callable[[Request], Coroutine[Any, Any, None]]:
+    """Build a FastAPI dependency enforcing minimum RBAC role."""
+    from tokenguard.core.rbac import ROLE_LEVEL
+
+    required_level = ROLE_LEVEL[min_role]
+
+    async def _dep(request: Request) -> None:
+        await require_admin(request)
+        principal = get_current_principal(request)
+        if ROLE_LEVEL.get(principal.role, 0) < required_level:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Forbidden: role '{principal.role}' lacks required '{min_role}' permission",
+            )
+
+    return _dep
 
 
 def _check_ip_safety(
@@ -587,12 +664,20 @@ def validate_provider_url(
     return cleaned.rstrip("/")
 
 
-def hash_auth_scope(auth_header: str | None, session_tag: str | None = None, agent_tag: str | None = None) -> str:
+def hash_auth_scope(
+    auth_header: str | None,
+    session_tag: str | None = None,
+    agent_tag: str | None = None,
+    tenant_id: str | None = None,
+) -> str:
     """Derive a non-reversible tenant/caller isolation scope hash for caching."""
     raw_auth = (auth_header or "anonymous").strip()
     auth_digest = hashlib.sha256(raw_auth.encode("utf-8")).hexdigest()[:16]
     session_part = sanitize_log_text(session_tag, max_len=64) or "-"
     agent_part = sanitize_log_text(agent_tag, max_len=64) or "-"
+    if tenant_id and tenant_id.strip() and tenant_id.strip() != "default":
+        tenant_part = sanitize_log_text(tenant_id, max_len=32) or "default"
+        return f"ten:{tenant_part}|auth:{auth_digest}|sess:{session_part}|agent:{agent_part}"
     return f"auth:{auth_digest}|sess:{session_part}|agent:{agent_part}"
 
 

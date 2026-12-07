@@ -17,8 +17,10 @@
             <select id="model-filter" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
                 <option value="">All Models</option>
             </select>
-            <input type="text" id="search-input" placeholder="Search correlation ID, session..." class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm w-64">
+            <input type="date" id="start-date" aria-label="Start date" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
+            <input type="text" id="search-input" aria-label="Search requests" placeholder="Search correlation ID, session, model..." class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm w-64">
             <button onclick="loadRequests()" class="btn-secondary">Refresh</button>
+            <button onclick="exportFilteredCsv()" class="btn-secondary">Export CSV</button>
         </div>
     </div>
 
@@ -56,6 +58,23 @@
 <script>
     let requestOffset = 0;
     const REQUEST_LIMIT = 50;
+    let lastLoadedRequests = [];
+
+    async function loadModelFilter() {
+        try {
+            const models = await apiGet('/models');
+            const select = document.getElementById('model-filter');
+            const cur = select.value;
+            select.innerHTML = '<option value="">All Models</option>';
+            [...new Set(models.map(m => m.model_name))].forEach(name => {
+                const opt = document.createElement('option');
+                opt.value = name;
+                opt.textContent = name;
+                select.appendChild(opt);
+            });
+            select.value = cur;
+        } catch (_) {}
+    }
 
     async function loadRequests(append = false) {
         if (!append) {
@@ -69,10 +88,15 @@
             });
             const status = document.getElementById('status-filter').value;
             const model = document.getElementById('model-filter').value;
+            const search = document.getElementById('search-input').value.trim();
+            const startDate = document.getElementById('start-date').value;
             if (status) params.append('status', status);
             if (model) params.append('model', model);
+            if (search) params.append('search', search);
+            if (startDate) params.append('start_date', startDate + 'T00:00:00Z');
 
             const requests = await apiGet('/requests?' + params.toString());
+            lastLoadedRequests = append ? lastLoadedRequests.concat(requests) : requests;
             if (!append) renderRequests(requests);
             else appendRequests(requests);
             requestOffset += requests.length;
@@ -81,6 +105,18 @@
             console.error('Failed to load requests:', error);
             showToast('Failed to load requests', 'error');
         }
+    }
+
+    function exportFilteredCsv() {
+        const cols = ['correlation_id', 'status', 'selected_model', 'total_tokens', 'estimated_cost_usd', 'latency_ms', 'session_tag'];
+        const lines = [cols.join(',')].concat(lastLoadedRequests.map(r => cols.map(c => JSON.stringify(r[c] ?? '')).join(',')));
+        const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `tokenguard-requests-${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
     }
 
     function loadMoreRequests() {
@@ -178,10 +214,11 @@
         if (e.key === 'Enter') loadRequests();
     });
 
-    ['status-filter', 'model-filter'].forEach(id => {
+    ['status-filter', 'model-filter', 'start-date'].forEach(id => {
         document.getElementById(id).addEventListener('change', () => loadRequests());
     });
 
+    loadModelFilter();
     loadRequests();
 </script>
 {% endblock %}

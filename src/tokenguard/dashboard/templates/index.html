@@ -116,13 +116,18 @@
 
     async function loadDashboard() {
         try {
-            const [summary, requests] = await Promise.all([
+            const [summary, requests, events, anomalies] = await Promise.all([
                 apiGet('/analytics/summary?hours=24'),
                 apiGet('/requests?limit=10'),
+                apiGet('/protection/events?hours=24&limit=200'),
+                apiGet('/analytics/anomalies?hours=24'),
             ]);
             updateStats(summary);
-            updateCharts(summary);
+            updateCharts(summary, events);
             updateRecentRequests(requests);
+            if (anomalies && Array.isArray(anomalies.findings) && anomalies.findings.length > 0) {
+                document.getElementById('system-status-text').textContent = `Running (${anomalies.findings.length} advisory alerts)`;
+            }
         } catch (error) {
             console.error('Failed to load dashboard:', error);
             showToast('Failed to load dashboard data', 'error');
@@ -136,7 +141,7 @@
         document.getElementById('stat-cache-hit-rate').textContent = (summary.cache_hit_rate * 100).toFixed(1) + '%';
     }
 
-    function updateCharts(summary) {
+    function updateCharts(summary, protectionEvents) {
         const series = Array.isArray(summary.time_series) ? summary.time_series : [];
         const ctx1 = document.getElementById('requests-chart').getContext('2d');
         if (requestsChart) requestsChart.destroy();
@@ -207,16 +212,28 @@
             }
         });
 
-        // Protection events (mock for now)
+        // Protection events (aggregated from real API events)
+        const signalCounts = { loop: 0, retry: 0, budget: 0, token_volume: 0, frequency: 0, other: 0 };
+        (Array.isArray(protectionEvents) ? protectionEvents : []).forEach(ev => {
+            const k = Object.prototype.hasOwnProperty.call(signalCounts, ev.signal_type) ? ev.signal_type : 'other';
+            signalCounts[k] += 1;
+        });
         const ctx4 = document.getElementById('protection-chart').getContext('2d');
         if (protectionChart) protectionChart.destroy();
         protectionChart = new Chart(ctx4, {
             type: 'bar',
             data: {
-                labels: ['Loop', 'Retry', 'Budget', 'Token Volume', 'Frequency'],
+                labels: ['Loop', 'Retry', 'Budget', 'Token Volume', 'Frequency', 'Other'],
                 datasets: [{
                     label: 'Events',
-                    data: [2, 5, 1, 0, 3],
+                    data: [
+                        signalCounts.loop,
+                        signalCounts.retry,
+                        signalCounts.budget,
+                        signalCounts.token_volume,
+                        signalCounts.frequency,
+                        signalCounts.other,
+                    ],
                     backgroundColor: 'rgba(239, 68, 68, 0.8)',
                 }]
             },

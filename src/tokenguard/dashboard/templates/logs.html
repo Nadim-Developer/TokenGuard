@@ -154,16 +154,16 @@ Loading logs...
                     <div class="flex items-center gap-3">
                         <span class="status-dot status-${h.healthy ? 'active' : 'error'}"></span>
                         <div>
-                            <p class="font-medium text-gray-900 dark:text-white">${h.name}</p>
-                            <p class="text-sm text-gray-500 dark:text-gray-400">${h.type} • ${h.base_url}</p>
+                            <p class="font-medium text-gray-900 dark:text-white">${escapeHtml(h.name)}</p>
+                            <p class="text-sm text-gray-500 dark:text-gray-400">${escapeHtml(h.type)} &bull; ${escapeHtml(h.base_url)}</p>
                         </div>
                     </div>
                     <div class="text-right">
                         <p class="text-sm ${h.healthy ? 'text-green-600' : 'text-red-600'} font-medium">
                             ${h.healthy ? 'Healthy' : 'Unhealthy'}
                         </p>
-                        ${h.last_checked ? `<p class="text-xs text-gray-500">Last checked: ${timeAgo(h.last_checked)}</p>` : ''}
-                        ${h.error ? `<p class="text-xs text-red-600">${h.error}</p>` : ''}
+                        ${h.last_tested_at ? `<p class="text-xs text-gray-500">Last checked: ${escapeHtml(timeAgo(h.last_tested_at))}</p>` : ''}
+                        ${h.last_error ? `<p class="text-xs text-red-600">${escapeHtml(h.last_error)}</p>` : ''}
                     </div>
                 </div>
             `).join('');

@@ -17,21 +17,35 @@ try:
 except ImportError:  # pragma: no cover
     psutil = None
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, desc, func, select
+from sqlalchemy import delete, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tokenguard.analytics.anomalies import detect_anomalies
 from tokenguard.cache.engine import cache_engine
 from tokenguard.cache.semantic import semantic_cache
+from tokenguard.config.policy import (
+    apply_policy,
+    get_effective_policy,
+    parse_policy_document,
+    preview_policy,
+    rollback_policy,
+)
 from tokenguard.config.settings import _is_loopback_host, get_settings
+from tokenguard.core.alerts import ScopeType, alert_manager
 from tokenguard.core.logging import get_logger
+from tokenguard.core.oidc import OIDCError, oidc_client
+from tokenguard.core.rbac import RoleType, create_rbac_token, delete_rbac_token, list_rbac_tokens, verify_rbac_token
 from tokenguard.core.security import (
     SecretVaultError,
     create_session_cookie,
+    extract_session_principal,
+    get_current_principal,
     get_vault,
     login_rate_limiter,
     redact_secret_text,
-    require_admin,
+    require_role,
     revoke_session_cookie,
     rotate_session_epoch,
     sanitize_log_text,
@@ -44,6 +58,7 @@ from tokenguard.hitl.manager import HITLConflictError, HITLExpiredError, HITLOwn
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import adapter_registry
 from tokenguard.providers.openai_compatible import CustomOpenAIAdapter  # noqa: F401
+from tokenguard.providers.plugin import plugin_manager
 from tokenguard.storage.database import backup_database, get_db
 from tokenguard.storage.models import (
     AgentSession,
@@ -64,9 +79,11 @@ from tokenguard.storage.models import (
 logger = get_logger(__name__)
 _PROCESS_START_TIME = time.monotonic()
 
-# Separate auth router (unprotected login/status) and admin router (protected)
+# Separate public auth router and RBAC-protected management router
 router = APIRouter()
-admin_router = APIRouter(dependencies=[Depends(require_admin)])
+admin_router = APIRouter(dependencies=[Depends(require_role("viewer"))])
+_OP_DEP = [Depends(require_role("operator"))]
+_ADMIN_DEP = [Depends(require_role("admin"))]
 
 
 # --- Auth models & endpoints ---
@@ -109,29 +126,82 @@ async def admin_logout(request: Request, response: Response) -> dict[str, Any]:
     return {"authenticated": False}
 
 
-@admin_router.post("/auth/rotate-sessions")
+@admin_router.post("/auth/rotate-sessions", dependencies=_ADMIN_DEP)
 async def rotate_sessions() -> dict[str, Any]:
     """Invalidate all previously issued admin session cookies."""
     new_epoch = rotate_session_epoch(get_settings())
     return {"rotated": True, "session_epoch": new_epoch}
 
 
+@admin_router.get("/auth/me")
+async def get_auth_me(request: Request) -> dict[str, Any]:
+    """Return authenticated principal identity metadata."""
+    p = get_current_principal(request)
+    return {"subject": p.subject, "role": p.role, "tenant_id": p.tenant_id, "auth_method": p.auth_method}
+
+
+@router.get("/auth/oidc/login")
+async def oidc_login() -> RedirectResponse:
+    """Initiate OIDC PKCE redirect flow when OIDC is enabled."""
+    try:
+        auth_url, _state = oidc_client.build_authorization_redirect(get_settings())
+    except (OIDCError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RedirectResponse(url=auth_url, status_code=302)
+
+
+@router.get("/auth/oidc/callback")
+async def oidc_callback(code: str, state: str, request: Request, response: Response) -> dict[str, Any]:
+    """Complete OIDC callback, map claims to role, and set signed identity-only session cookie."""
+    settings = get_settings()
+    try:
+        ident = await oidc_client.exchange_code(code=code, state=state, settings=settings)
+    except (OIDCError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    role_val = ident["role"]
+    if role_val == "admin":
+        typed_role: RoleType = "admin"
+    elif role_val == "operator":
+        typed_role = "operator"
+    else:
+        typed_role = "viewer"
+    cookie_val = create_session_cookie(
+        settings,
+        subject=ident["subject"],
+        role=typed_role,
+        tenant_id=ident["tenant_id"],
+    )
+    response.set_cookie(
+        key="tg_admin_session",
+        value=cookie_val,
+        httponly=True,
+        samesite="strict",
+        secure=should_use_secure_cookie(request, settings),
+        path="/",
+        max_age=settings.security.session_ttl_seconds,
+    )
+    return {"authenticated": True, **ident}
+
+
 @router.get("/auth/status")
 async def admin_auth_status(request: Request) -> dict[str, Any]:
-    """Return whether current caller holds a valid admin credential or session."""
+    """Return whether current caller holds a valid credential or session."""
     settings = get_settings()
     if not settings.security.require_admin_auth:
-        return {"authenticated": True, "auth_required": False}
+        return {"authenticated": True, "auth_required": False, "role": "admin"}
     auth_header = request.headers.get("authorization", "")
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
     header_tok = request.headers.get("x-admin-token")
     cookie_val = request.cookies.get("tg_admin_session")
-    authed = (
-        verify_admin_token(bearer, settings)
-        or verify_admin_token(header_tok, settings)
-        or verify_session_cookie(cookie_val, settings)
-    )
-    return {"authenticated": authed, "auth_required": True}
+    if verify_admin_token(bearer, settings) or verify_admin_token(header_tok, settings):
+        return {"authenticated": True, "auth_required": True, "role": "admin", "subject": "admin"}
+    rbac_match = verify_rbac_token(bearer, settings) or verify_rbac_token(header_tok, settings)
+    if rbac_match is not None:
+        return {"authenticated": True, "auth_required": True, "role": rbac_match[1], "subject": rbac_match[0]}
+    cookie_p = extract_session_principal(cookie_val, settings)
+    if cookie_p is not None and verify_session_cookie(cookie_val, settings):
+        return {"authenticated": True, "auth_required": True, "role": cookie_p[1], "subject": cookie_p[0]}
+    return {"authenticated": False, "auth_required": True}
 
 
 # --- Pydantic models for API ---
@@ -340,7 +410,7 @@ async def list_providers(
     return [_provider_to_response(p) for p in result.scalars().all()]
 
 
-@admin_router.post("/providers", response_model=ProviderResponse, status_code=201)
+@admin_router.post("/providers", response_model=ProviderResponse, status_code=201, dependencies=_ADMIN_DEP)
 async def create_provider(
     data: ProviderCreate,
     session: AsyncSession = Depends(get_db),
@@ -394,7 +464,7 @@ async def get_provider(
     return _provider_to_response(provider)
 
 
-@admin_router.patch("/providers/{provider_id}", response_model=ProviderResponse)
+@admin_router.patch("/providers/{provider_id}", response_model=ProviderResponse, dependencies=_ADMIN_DEP)
 async def update_provider(
     provider_id: str,
     data: ProviderUpdate,
@@ -431,7 +501,7 @@ async def update_provider(
     return _provider_to_response(provider)
 
 
-@admin_router.delete("/providers/{provider_id}", status_code=204)
+@admin_router.delete("/providers/{provider_id}", status_code=204, dependencies=_ADMIN_DEP)
 async def delete_provider(
     provider_id: str,
     session: AsyncSession = Depends(get_db),
@@ -518,7 +588,7 @@ async def _sync_discovered_models(
     return synced
 
 
-@admin_router.post("/providers/{provider_id}/test")
+@admin_router.post("/providers/{provider_id}/test", dependencies=_OP_DEP)
 async def test_provider(
     provider_id: str,
     session: AsyncSession = Depends(get_db),
@@ -559,7 +629,7 @@ async def test_provider(
         await adapter.close()
 
 
-@admin_router.post("/providers/{provider_id}/discover-models")
+@admin_router.post("/providers/{provider_id}/discover-models", dependencies=_OP_DEP)
 async def discover_provider_models(
     provider_id: str,
     session: AsyncSession = Depends(get_db),
@@ -619,7 +689,7 @@ async def list_models(
     ]
 
 
-@admin_router.patch("/models/{model_id}", response_model=ModelResponse)
+@admin_router.patch("/models/{model_id}", response_model=ModelResponse, dependencies=_ADMIN_DEP)
 async def update_model(
     model_id: str,
     data: ModelUpdate,
@@ -672,7 +742,7 @@ async def list_routing_policies(session: AsyncSession = Depends(get_db)) -> list
     ]
 
 
-@admin_router.post("/routing-policies", response_model=RoutingPolicyResponse, status_code=201)
+@admin_router.post("/routing-policies", response_model=RoutingPolicyResponse, status_code=201, dependencies=_ADMIN_DEP)
 async def create_routing_policy(
     data: RoutingPolicyCreate,
     session: AsyncSession = Depends(get_db),
@@ -698,7 +768,7 @@ async def create_routing_policy(
     )
 
 
-@admin_router.patch("/routing-policies/{policy_id}", response_model=RoutingPolicyResponse)
+@admin_router.patch("/routing-policies/{policy_id}", response_model=RoutingPolicyResponse, dependencies=_ADMIN_DEP)
 async def update_routing_policy(
     policy_id: str,
     data: RoutingPolicyUpdate,
@@ -726,7 +796,7 @@ async def update_routing_policy(
     )
 
 
-@admin_router.delete("/routing-policies/{policy_id}", status_code=204)
+@admin_router.delete("/routing-policies/{policy_id}", status_code=204, dependencies=_ADMIN_DEP)
 async def delete_routing_policy(policy_id: str, session: AsyncSession = Depends(get_db)) -> None:
     policy = await session.get(RoutingPolicy, policy_id)
     if not policy:
@@ -738,14 +808,19 @@ async def delete_routing_policy(policy_id: str, session: AsyncSession = Depends(
 # --- Request records & analytics ---
 @admin_router.get("/requests", response_model=list[RequestRecordResponse])
 async def list_requests(
+    request: Request,
     limit: int = Query(100, le=1000),
     offset: int = Query(0, ge=0),
     status: str | None = Query(None),
     session_tag: str | None = Query(None),
     model: str | None = Query(None),
     correlation_id: str | None = Query(None),
+    search: str | None = Query(None, max_length=120),
+    start_date: str | None = Query(None, max_length=40),
+    end_date: str | None = Query(None, max_length=40),
     session: AsyncSession = Depends(get_db),
 ) -> list[RequestRecordResponse]:
+    principal = get_current_principal(request)
     query = select(RequestRecord).order_by(desc(RequestRecord.started_at))
     if correlation_id:
         query = query.where(RequestRecord.correlation_id == correlation_id)
@@ -758,8 +833,27 @@ async def list_requests(
         query = query.where(RequestRecord.session_tag == session_tag)
     if model:
         query = query.where(RequestRecord.selected_model == model)
+    if search:
+        pat = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                RequestRecord.correlation_id.ilike(pat),
+                RequestRecord.session_tag.ilike(pat),
+                RequestRecord.agent_tag.ilike(pat),
+                RequestRecord.selected_model.ilike(pat),
+            )
+        )
+    if start_date:
+        with contextlib.suppress(ValueError):
+            query = query.where(RequestRecord.started_at >= datetime.fromisoformat(start_date.replace("Z", "+00:00")))
+    if end_date:
+        with contextlib.suppress(ValueError):
+            query = query.where(RequestRecord.started_at <= datetime.fromisoformat(end_date.replace("Z", "+00:00")))
     query = query.limit(limit).offset(offset)
     result = await session.execute(query)
+    rows = list(result.scalars().all())
+    if principal.tenant_id != "default":
+        rows = [r for r in rows if (r.request_metadata or {}).get("tenant_id", "default") == principal.tenant_id]
     return [
         RequestRecordResponse(
             id=r.id,
@@ -787,7 +881,7 @@ async def list_requests(
             error_code=r.error_code,
             error_message=r.error_message,
         )
-        for r in result.scalars().all()
+        for r in rows
     ]
 
 
@@ -915,13 +1009,22 @@ async def get_analytics_summary(
     }
 
 
+@admin_router.get("/analytics/anomalies")
+async def get_analytics_anomalies(
+    hours: int = Query(24, ge=1, le=168),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Advisory heuristic anomaly findings over recent traffic."""
+    return await detect_anomalies(session, hours=hours)
+
+
 # --- Protection & HITL endpoints ---
 @admin_router.get("/protection/rules")
 async def list_protection_rules(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
     return await protection_engine.list_rules(session)
 
 
-@admin_router.post("/protection/rules", status_code=201)
+@admin_router.post("/protection/rules", status_code=201, dependencies=_ADMIN_DEP)
 async def create_protection_rule(
     data: ProtectionRuleCreate,
     session: AsyncSession = Depends(get_db),
@@ -941,7 +1044,7 @@ async def create_protection_rule(
     return rule
 
 
-@admin_router.patch("/protection/rules/{rule_id}")
+@admin_router.patch("/protection/rules/{rule_id}", dependencies=_ADMIN_DEP)
 async def update_protection_rule(
     rule_id: str,
     data: ProtectionRuleUpdate,
@@ -958,7 +1061,7 @@ async def update_protection_rule(
     raise HTTPException(status_code=404, detail="Protection rule not found")
 
 
-@admin_router.delete("/protection/rules/{rule_id}", status_code=204)
+@admin_router.delete("/protection/rules/{rule_id}", status_code=204, dependencies=_ADMIN_DEP)
 async def delete_protection_rule(rule_id: str, session: AsyncSession = Depends(get_db)) -> None:
     rules = await protection_engine.list_rules(session)
     new_rules = [r for r in rules if r.get("id") != rule_id]
@@ -1023,7 +1126,7 @@ async def list_pending_hitl(
     ]
 
 
-@admin_router.post("/protection/events/{event_id}/resolve")
+@admin_router.post("/protection/events/{event_id}/resolve", dependencies=_OP_DEP)
 async def resolve_protection_event(
     event_id: str,
     data: HITLEventResolveRequest,
@@ -1053,14 +1156,14 @@ async def resolve_protection_event(
     return resolved
 
 
-@admin_router.post("/protection/emergency-stop")
+@admin_router.post("/protection/emergency-stop", dependencies=_OP_DEP)
 async def trigger_emergency_stop(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     await protection_engine.set_emergency_stop(session, True)
     await session.commit()
     return {"emergency_stop": True}
 
 
-@admin_router.post("/protection/emergency-resume")
+@admin_router.post("/protection/emergency-resume", dependencies=_OP_DEP)
 async def resume_emergency_stop(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     await protection_engine.set_emergency_stop(session, False)
     await session.commit()
@@ -1088,7 +1191,7 @@ async def list_agent_sessions(session: AsyncSession = Depends(get_db)) -> list[d
     ]
 
 
-@admin_router.put("/sessions/{session_tag}/budget")
+@admin_router.put("/sessions/{session_tag}/budget", dependencies=_OP_DEP)
 async def set_session_budget(
     session_tag: str,
     data: SessionBudgetRequest,
@@ -1149,7 +1252,7 @@ async def list_cache_entries(
     ]
 
 
-@admin_router.post("/cache/clear")
+@admin_router.post("/cache/clear", dependencies=_OP_DEP)
 async def clear_cache(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     removed = await cache_engine.clear_all(session)
     sem_removed = semantic_cache.clear()
@@ -1157,7 +1260,7 @@ async def clear_cache(session: AsyncSession = Depends(get_db)) -> dict[str, Any]
     return {"cleared": removed, "semantic_cleared": sem_removed}
 
 
-@admin_router.post("/cache/invalidate")
+@admin_router.post("/cache/invalidate", dependencies=_OP_DEP)
 async def invalidate_cache_entry(
     data: CacheInvalidateRequest,
     session: AsyncSession = Depends(get_db),
@@ -1254,7 +1357,7 @@ async def get_setting(key: str, session: AsyncSession = Depends(get_db)) -> dict
     }
 
 
-@admin_router.put("/settings/{key}")
+@admin_router.put("/settings/{key}", dependencies=_ADMIN_DEP)
 async def set_setting(
     key: str,
     payload: SettingUpdateRequest | None = Body(None),
@@ -1319,7 +1422,7 @@ async def set_setting(
 
 
 # --- Admin export & data deletion ---
-@admin_router.post("/admin/export")
+@admin_router.post("/admin/export", dependencies=_ADMIN_DEP)
 async def export_admin_data(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     """Export non-secret providers, policies, requests, and protection events to exports_dir."""
     settings = get_settings()
@@ -1353,14 +1456,14 @@ async def export_admin_data(session: AsyncSession = Depends(get_db)) -> dict[str
     return {"exported": True, "file": export_path.name}
 
 
-@admin_router.post("/admin/backup")
+@admin_router.post("/admin/backup", dependencies=_ADMIN_DEP)
 async def backup_admin_db() -> dict[str, Any]:
     """Create a consistent SQLite backup file in data/backups."""
     backup_path = await backup_database()
     return {"backed_up": True, "file": backup_path.name}
 
 
-@admin_router.post("/admin/delete-all-data")
+@admin_router.post("/admin/delete-all-data", dependencies=_ADMIN_DEP)
 async def delete_all_data(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     """Delete local database records, cached responses, and encrypted provider secrets."""
     await session.execute(delete(UsageEstimate))
@@ -1378,6 +1481,131 @@ async def delete_all_data(session: AsyncSession = Depends(get_db)) -> dict[str, 
     protection_engine.reset_runtime_state()
     await session.commit()
     return {"deleted": True}
+
+
+# --- Phase 6: RBAC tokens, scoped budget quotas, alert webhooks, declarative policies & plugins ---
+class RBACTokenCreateRequest(BaseModel):
+    subject: str = Field(..., min_length=1, max_length=100)
+    role: RoleType
+    tenant_id: str = Field("default", min_length=1, max_length=64)
+
+
+class BudgetQuotaUpsertRequest(BaseModel):
+    scope_type: ScopeType
+    scope_id: str = Field(..., min_length=1, max_length=128)
+    soft_limit_usd: float | None = Field(None, ge=0, le=1_000_000)
+    hard_limit_usd: float | None = Field(None, ge=0, le=1_000_000)
+
+
+class AlertWebhookCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    url: str = Field(..., min_length=8, max_length=500)
+
+
+class PolicyDocumentRequest(BaseModel):
+    content: str = Field(..., min_length=2, max_length=200_000)
+    format: Literal["yaml", "json"] = "yaml"
+
+
+@admin_router.get("/rbac/tokens", dependencies=_ADMIN_DEP)
+async def api_list_rbac_tokens() -> list[dict[str, Any]]:
+    return list_rbac_tokens(get_settings())
+
+
+@admin_router.post("/rbac/tokens", status_code=201, dependencies=_ADMIN_DEP)
+async def api_create_rbac_token(data: RBACTokenCreateRequest) -> dict[str, Any]:
+    return create_rbac_token(data.subject, data.role, data.tenant_id, get_settings())
+
+
+@admin_router.delete("/rbac/tokens/{token_id}", status_code=204, dependencies=_ADMIN_DEP)
+async def api_delete_rbac_token(token_id: str) -> None:
+    if not delete_rbac_token(token_id, get_settings()):
+        raise HTTPException(status_code=404, detail="RBAC token not found")
+
+
+@admin_router.get("/budgets/quotas")
+async def api_list_budget_quotas(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await alert_manager.list_quotas(session)
+
+
+@admin_router.put("/budgets/quotas", dependencies=_ADMIN_DEP)
+async def api_upsert_budget_quota(
+    data: BudgetQuotaUpsertRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await alert_manager.upsert_quota(
+        session,
+        scope_type=data.scope_type,
+        scope_id=data.scope_id,
+        soft_limit_usd=data.soft_limit_usd,
+        hard_limit_usd=data.hard_limit_usd,
+    )
+    await session.commit()
+    return res
+
+
+@admin_router.get("/alerts/webhooks", dependencies=_ADMIN_DEP)
+async def api_list_alert_webhooks(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await alert_manager.list_webhooks(session)
+
+
+@admin_router.post("/alerts/webhooks", status_code=201, dependencies=_ADMIN_DEP)
+async def api_create_alert_webhook(
+    data: AlertWebhookCreateRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        hook = await alert_manager.register_webhook(session, data.name, data.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await session.commit()
+    return hook
+
+
+@admin_router.get("/policies/effective")
+async def api_effective_policy(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    return await get_effective_policy(session)
+
+
+@admin_router.post("/policies/preview", dependencies=_ADMIN_DEP)
+async def api_preview_policy(
+    data: PolicyDocumentRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        bundle = parse_policy_document(data.content, fmt=data.format)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await preview_policy(session, bundle)
+
+
+@admin_router.post("/policies/apply", dependencies=_ADMIN_DEP)
+async def api_apply_policy(
+    data: PolicyDocumentRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        bundle = parse_policy_document(data.content, fmt=data.format)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    res = await apply_policy(session, bundle)
+    await session.commit()
+    return res
+
+
+@admin_router.post("/policies/rollback/{version_id}", dependencies=_ADMIN_DEP)
+async def api_rollback_policy(version_id: str, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    try:
+        res = await rollback_policy(session, version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await session.commit()
+    return res
+
+
+@admin_router.get("/plugins")
+async def api_list_plugins() -> list[dict[str, str]]:
+    return plugin_manager.list_plugins()
 
 
 router.include_router(admin_router)

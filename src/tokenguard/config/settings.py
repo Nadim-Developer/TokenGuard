@@ -147,6 +147,41 @@ class CacheSettings(BaseSettings):
     semantic_max_entries_per_scope: int = 250
 
 
+class OIDCSettings(BaseSettings):
+    """Optional external OIDC/OAuth configuration for dashboard SSO."""
+
+    model_config = SettingsConfigDict(env_prefix="TG_OIDC_", extra="ignore")
+
+    enabled: bool = False
+    issuer_url: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    redirect_uri: str = "http://127.0.0.1:8080/api/v1/auth/oidc/callback"
+    role_claim: str = "roles"
+    tenant_claim: str = "tenant_id"
+    default_role: Literal["viewer", "operator", "admin"] = "viewer"
+    scopes: str = "openid profile email"
+
+
+class ObservabilitySettings(BaseSettings):
+    """Prometheus and OpenTelemetry configuration."""
+
+    model_config = SettingsConfigDict(env_prefix="TG_OBS_", extra="ignore")
+
+    metrics_enabled: bool = True
+    metrics_auth_required: bool = False
+    tracing_enabled: bool = True
+
+
+class AlertSettings(BaseSettings):
+    """Alerting defaults."""
+
+    model_config = SettingsConfigDict(env_prefix="TG_ALERT_", extra="ignore")
+
+    webhook_timeout_seconds: float = 5.0
+    dedup_window_seconds: float = 60.0
+
+
 class Settings(BaseSettings):
     """Main application settings."""
 
@@ -171,6 +206,9 @@ class Settings(BaseSettings):
     provider: ProviderSettings = Field(default_factory=ProviderSettings)
     protection: ProtectionSettings = Field(default_factory=ProtectionSettings)
     cache: CacheSettings = Field(default_factory=CacheSettings)
+    oidc: OIDCSettings = Field(default_factory=OIDCSettings)
+    observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
+    alerts: AlertSettings = Field(default_factory=AlertSettings)
 
     @model_validator(mode="after")
     def enforce_localhost_binding(self) -> Settings:

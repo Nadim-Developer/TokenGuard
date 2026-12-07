@@ -167,7 +167,7 @@
                         <span id="system-status-text">Running</span>
                     </div>
                     <!-- Theme toggle -->
-                    <button onclick="toggleTheme()" class="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700">
+                    <button onclick="toggleTheme()" aria-label="Toggle color theme" class="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-primary-500">
                         <i class="fas fa-sun text-xl" id="theme-icon-sun"></i>
                         <i class="fas fa-moon text-xl hidden" id="theme-icon-moon"></i>
                     </button>
@@ -361,6 +361,13 @@
         function formatDuration(ms) {
             if (ms < 1000) return ms + 'ms';
             return (ms / 1000).toFixed(1) + 's';
+        }
+
+        function formatBytes(bytes) {
+            if (!bytes || bytes <= 0) return '0 B';
+            const units = ['B', 'KB', 'MB', 'GB'];
+            const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+            return (bytes / Math.pow(1024, idx)).toFixed(idx === 0 ? 0 : 1) + ' ' + units[idx];
         }
 
         function timeAgo(dateString) {
