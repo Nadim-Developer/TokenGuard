@@ -1,7 +1,7 @@
 # TokenGuard — Security Audit
 
-**Audit Date:** 2026-12-06  
-**Scope:** Authentication, authorization, secret storage, log redaction, cache isolation, SSRF, CORS, input/size/rate limits, SQL injection, path traversal, XSS, and network binding.
+**Audit Date:** 2026-12-07 (`v0.2.0`)  
+**Scope:** Authentication, RBAC/SSO, session lifecycle, secret vault & key rotation, log redaction, cache isolation, SSRF/redirects/response caps, CORS, CSRF/reverse proxy, rate limits, XSS, CSP, and network binding.
 
 ---
 
@@ -9,42 +9,23 @@
 
 | Control | Implementation | Location | Status |
 | --- | --- | --- | --- |
-| Admin Authentication | Bearer / `X-Admin-Token` / HMAC-signed `HttpOnly` `SameSite=Strict` cookie + strict `(scheme, host, port)` CSRF `Origin` validation | `src/tokenguard/core/security.py`, `api/router.py` | **Verified** |
-| Login Brute-Force Protection | `LoginRateLimiter` sliding window (`429` after `auth_max_failures_per_minute`) | `src/tokenguard/core/security.py`, `api/router.py` | **Verified** |
-| Constant-Time Token Check | `secrets.compare_digest` | `src/tokenguard/core/security.py` | **Verified** |
-| API Key Encryption & Vault Integrity | Fernet symmetric encryption (`data/.secrets.enc` with `data/.master.key` / `TG_SECURITY_MASTER_KEY`), atomic temp-file writes (`fsync` + `replace`), fail-closed `SecretVaultError` on invalid key/corruption | `src/tokenguard/core/security.py`, `api/router.py`, `proxy/router.py` | **Verified** |
-| Secret Redaction in Logs & Errors | `redact_secrets` + `redact_secret_text` | `src/tokenguard/core/logging.py`, `core/security.py` | **Verified** |
-| Cache Scope Isolation | `SHA-256` of `Authorization` + `session_tag` + `agent_tag` + model + `optimization_applied` | `src/tokenguard/core/security.py`, `cache/engine.py` | **Verified** |
-| Sensitive Response Cache Exclusion | Excludes `Set-Cookie`, `Cache-Control: private/no-store`, and secret token substrings | `src/tokenguard/cache/engine.py` | **Verified** |
-| SSRF, DNS Rebinding & Redirect Protection | URL scheme (`http`/`https`), no userinfo (`@`), strict fail-closed IPv4/IPv6 DNS validation + connection-time `SafeNetworkBackend`/`SafeHTTPTransport` with TLS SNI preserved and `follow_redirects=False` | `src/tokenguard/core/security.py`, `providers/base.py` | **Verified** |
-| CORS Hardening | Disables `allow_credentials` whenever `"*"` is present in `cors_origins` | `src/tokenguard/main.py` | **Verified** |
-| Request Size, Concurrency & Rate Limits | ASGI `RequestSizeLimitMiddleware` (Content-Length + streaming), `ConcurrencyLimitMiddleware`, `RateLimitMiddleware` | `src/tokenguard/proxy/middleware.py` | **Verified** |
-| Loopback Binding Guard | `enforce_localhost_binding` + CLI `--host` check + `/api/v1/settings/*` guardrails | `src/tokenguard/config/settings.py`, `cli/main.py`, `api/router.py` | **Verified** |
-| SQL Injection Prevention | Parameterized SQLAlchemy ORM queries throughout | `src/tokenguard/api/router.py`, `proxy/router.py` | **Verified** |
-| Path Traversal Protection | Strict 64-hex `key_hash` validation + `Path.resolve()` containment in `CacheEngine` | `src/tokenguard/cache/engine.py` | **Verified** |
-| Dashboard XSS Mitigation | `escapeHtml()` applied to dynamic values interpolated into `innerHTML` | `src/tokenguard/dashboard/templates/*.html` | **Verified** |
+| Admin Authentication & Session Lifecycle | Constant-time Bearer / `X-Admin-Token` + epoch/nonce HMAC-signed `HttpOnly` `SameSite=Strict` cookie + `/auth/logout` nonce revocation + `/auth/rotate-sessions` | `src/tokenguard/core/security.py`, `api/router.py` | **Verified** |
+| RBAC & Tenant Isolation | `viewer`, `operator`, `admin` roles; hashed `SecretVault`-stored RBAC tokens + `require_role()` endpoint enforcement + `tenant_id` principal metadata | `src/tokenguard/core/rbac.py`, `api/router.py` | **Verified** |
+| OIDC SSO with PKCE | Authorization Code + `S256` PKCE verifier + JWKS signature verification issuing identity-only session cookies | `src/tokenguard/core/oidc.py`, `api/router.py` | **Verified** |
+| Reverse-Proxy CSRF & Cookie Flags | Exact `(scheme, hostname, port)` `Origin` checks honoring `trusted_proxies` / `X-Forwarded-Proto` + `should_use_secure_cookie()` (`auto`/`always`/`never`) | `src/tokenguard/core/security.py`, `config/settings.py` | **Verified** |
+| Brute-Force & Credential-Stuffing Protection | Per-IP (`auth_max_failures_per_minute`) + non-blocking global cap (`auth_max_failures_global_per_minute`) | `src/tokenguard/core/security.py`, `api/router.py` | **Verified** |
+| Encrypted `SecretVault` & Rotation | Fernet symmetric encryption (`data/.secrets.enc`), fail-closed `SecretVaultError` on invalid keys/corrupt blobs, atomic temp writes (`flush` + `fsync` + `0o600` + `replace`), master-key rotation, encrypted backup/restore | `src/tokenguard/core/security.py` | **Verified** |
+| Log & Query Redaction | `redact_secrets`, `redact_secret_text`, and `sanitize_log_text` applied to correlation/session/agent IDs and sanitized query strings | `src/tokenguard/core/logging.py`, `proxy/middleware.py` | **Verified** |
+| Cache Scope Isolation & Exclusion | Exact-first & opt-in semantic cache isolate keys by `SHA-256` caller auth + session/agent/model/tools/optimization flags; excludes `Set-Cookie`, `Cache-Control: private/no-store`, and secret patterns; validates 64-hex key paths | `src/tokenguard/cache/engine.py`, `cache/semantic.py` | **Verified** |
+| SSRF, DNS Rebinding, Loopback & Redirect Guard | `allow_private_network_providers=False` default, explicit `allow_loopback_providers=True`, IPv6 `::1` checked before `is_reserved`, `@` userinfo blocked, fail-closed DNS + `SafeNetworkBackend`/`SafeHTTPTransport` TCP-time check (TLS SNI preserved), request-time revalidation, `follow_redirects=False` + 3xx refusal, bounded `max_response_bytes`, SSRF-validated webhooks | `src/tokenguard/core/security.py`, `providers/base.py`, `core/alerts.py` | **Verified** |
+| Modern Security Headers & Dashboard XSS | Per-request CSP nonce (`script-src 'self' 'nonce-...'`), `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` (`X-XSS-Protection` removed), `escapeHtml()` across all templates including `logs.html` health checks | `src/tokenguard/proxy/middleware.py`, `dashboard/templates/*.html` | **Verified** |
+| Bounded Execution & SQL Injection Prevention | Streaming ASGI size limits (`413`), concurrency limits (`429`), per-IP rate limits (`429`), `workers == 1` guardrail, parameterized SQLAlchemy 2.x ORM queries | `src/tokenguard/proxy/middleware.py`, `storage/models.py` | **Verified** |
 
 ---
 
-## 2. Remediated Findings Summary
+## 2. CSRF Compatibility Policy & Operational Notes
 
-| ID | Severity | Vulnerability / Gap | Resolution Applied |
-| --- | --- | --- | --- |
-| SEC-1 | **P0** | **Dashboard XSS via `innerHTML`** | Added `escapeHtml()` in `base.html` and escaped dynamic values across all dashboard templates. |
-| SEC-2 | **P0** | **SSRF, DNS Rebinding & Redirect Gap** | Added strict fail-closed IPv4/IPv6 DNS resolution (`resolve_and_validate_host`), connection-time `SafeNetworkBackend`/`SafeHTTPTransport` preserving TLS SNI, rejected `@` credentials, and set `follow_redirects=False` on `httpx.AsyncClient`. |
-| SEC-3 | **P0** | **CORS Wildcard + Credentials** | Disabled `allow_credentials` when `cors_origins` contains `"*"`. |
-| SEC-4 | **P0** | **Missing Rate Limiting & Login Lockout** | Added `LoginRateLimiter` (`429`) on `/api/v1/auth/login` and `RateLimitMiddleware` (`429`) on `/v1/*`. |
-| SEC-5 | **P1** | **Sensitive Response Caching** | Excluded responses with `Set-Cookie`, `Cache-Control: private/no-store`, or secret token patterns. |
-| SEC-6 | **P1** | **Path Traversal & Cache Bounds** | Enforced 64-hex `key_hash` regex + `resolve()` containment and `max_cache_size_mb` LRU eviction. |
-| SEC-7 | **P1** | **Strict CSRF Origin Validation** | Strengthened `_check_csrf_origin()` to require exact `(scheme, hostname, port)` match and reject missing/`null`/malformed `Origin` headers for cookie-authenticated state-changing requests while preserving Bearer/`X-Admin-Token` API clients. |
-| SEC-8 | **P0** | **SecretVault Key-Mismatch / Corruption Overwrite** | Fixed `SecretVault._read_store()` to raise `SecretVaultError` instead of returning `{}` on invalid key or corrupted ciphertext, made writes atomic (`flush` + `fsync` + `replace`), and surfaced HTTP `500` recovery errors without overwriting stored credentials. |
-
----
-
-## 3. CSRF Compatibility Policy & Remaining Limitations
-
-1. **CSRF Compatibility Policy**: State-changing admin requests (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated with `Authorization: Bearer ...` or `X-Admin-Token` bypass `Origin` checks so CLI scripts and programmatic HTTP clients work without browser headers. Any state-changing request relying on the dashboard session cookie MUST send a valid `Origin` matching the request `(scheme, hostname, port)` — missing, `"null"`, or cross-scheme/cross-host/cross-port `Origin` headers are rejected with `403 Forbidden`. (If an uncommon non-browser HTTP client authenticates purely via cookies without an `Origin` header, it is intentionally rejected by design and must switch to Bearer/`X-Admin-Token` auth.)
-2. **TLS Termination for Remote Access**: TokenGuard defaults to HTTP on `127.0.0.1` (`SameSite=Strict`, `HttpOnly` cookie without `Secure` flag so localhost HTTP works out of the box). If deployed behind a reverse proxy, terminate TLS at the proxy and configure forwarded headers consistently.
-3. **Process-Local Rate Limiters**: `RateLimitMiddleware`, `LoginRateLimiter`, and `ProtectionEngine` sliding windows are in-memory per worker (`workers=1` default). Multi-worker deployments would require shared state.
-4. **Database Storage**: Provider API keys are encrypted via Fernet in `data/.secrets.enc` rather than SQLite, while request metadata and session tags in `data/tokenguard.db` rely on OS filesystem permissions.
-5. **Static Type Checking (`mypy`)**: Configured in `.github/workflows/ci.yml` (`mypy src/`), but blocked locally on this Windows 11 machine by AppLocker (`fscache` `.pyd` binary load failure), so `mypy` verification depends on GitHub Actions Linux/non-AppLocker runners.
+1. **CSRF Compatibility Policy**: State-changing admin requests (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated with `Authorization: Bearer ...` or `X-Admin-Token` bypass `Origin` checks so CLI scripts and API integrations work without browser headers. Cookie-authenticated state-changing requests MUST include a valid `Origin` matching `(scheme, hostname, port)` of the effective request URL (respecting `TG_SECURITY_TRUSTED_PROXIES`).
+2. **HTTPS Cookies Behind Proxies**: Set `TG_SECURITY_COOKIE_SECURE_MODE=always` (or keep `auto` with `TG_SECURITY_TRUSTED_PROXIES` configured) when serving TokenGuard behind a TLS-terminating reverse proxy.
+3. **Host AppLocker / Environment Note**: Static type checks (`mypy src/`) and `pytest` pass cleanly inside `.venv` (`SQLAlchemy 2.1.9`, `mypy 2.4.1`). On restricted Windows workstations with Application Control policies, freshly compiled `.exe` wrapper scripts and temporary `.pyd` installs outside approved paths may be blocked by Windows policy; invoke TokenGuard via `python -m tokenguard` or `python run.py` inside the project virtual environment.
+4. **Dependency Vulnerability Audit**: `pip_audit --vulnerability-service osv` executed cleanly with `0` known vulnerabilities reported, backed by GitHub Actions CI (`ubuntu-latest`/`windows-latest` × Python `3.11`–`3.14`), `CodeQL`, and `dependency-review` workflows.

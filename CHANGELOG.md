@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.2.0] - 2026-12-07 (Security, Reliability, Packaging & Production Feature Upgrade)
+
+### Security & Dependencies
+- Migrated ORM models (`src/tokenguard/storage/models.py`) to SQLAlchemy 2.x (`DeclarativeBase`, `Mapped`, `mapped_column`), upgraded `pyproject.toml` to `sqlalchemy>=2.0.36,<3.0` and `alembic>=1.14.0,<2.0`, removed unused `tiktoken`, added `opentelemetry-api`, and unified `__version__ = "0.2.0"` in `src/tokenguard/_version.py`.
+- Set `allow_private_network_providers: bool = False` by default alongside `allow_loopback_providers: bool = True`, and fixed IPv6 `::1` loopback ordering before `is_reserved` in `core/security.py`.
+- Added cookie `nonce` revocation (`/api/v1/auth/logout`), server-side session epoch rotation (`/api/v1/auth/rotate-sessions`), reverse-proxy-aware CSRF + `should_use_secure_cookie()` (`trusted_proxies`, `cookie_secure_mode`), and global credential-stuffing lockout (`auth_max_failures_global_per_minute`).
+- Added `SecretVault.rotate_master_key()`, `export_backup()`, `restore_backup()`, and guaranteed `.tmp` cleanup on atomic write failures.
+- Replaced deprecated `X-XSS-Protection` with per-request CSP nonce (`script-src` / `style-src` / `base-uri 'none'` / `object-src 'none'`), `Permissions-Policy`, and `Cross-Origin-Opener-Policy`, plus `sanitize_log_text()` for correlation/session/agent/query fields.
+- Added request-time provider URL validation, explicit HTTP `3xx` redirect refusal, `max_response_bytes` caps, and thread-safe `ProviderCircuitBreaker` locking in `providers/base.py`.
+
+### Reliability & Correctness
+- Raised `UpstreamInvalidResponseError` on malformed 2xx upstream JSON payloads (`proxy/router.py` returns `502 Bad Gateway` instead of leaking `200`).
+- Normalized non-streaming Anthropic `/v1/messages` responses to OpenAI `choices[0].message` format in `providers/openai_compatible.py`.
+- Restricted non-idempotent `POST` upstream retries to pre-request connection failures (`_is_retry_safe`) and honored `Retry-After` headers with backoff jitter.
+- Implemented live SQLite `SELECT 1` readiness probe in `GET /health/ready` (`503` on failure) and lifespan runtime state resets in `src/tokenguard/main.py`.
+- Removed implicit commits from read-only `database.get_session()` requests; added `verify_database_integrity()` and `restore_database()` (`restore-db` CLI command).
+- Guarded concurrent `AgentSession` and `CacheEntry` inserts with `IntegrityError` savepoints, randomized cache temp-file names, invalidated active cache entries on provider/model/policy changes, prevented fallback onto all-open circuit breakers, and enforced `proxy.workers == 1`.
+- Implemented true async HITL wait-and-resume (`asyncio.Event` waiters in `hitl/manager.py` honoring `x-tokenguard-hitl-wait` / `TG_PROTECTION_HITL_WAIT_TIMEOUT_SECONDS`).
+
+### New Production Capabilities, Deferred Features & Dashboard Fixes
+- Added RBAC (`viewer`/`operator`/`admin`, hashed `SecretVault` tokens, `tenant_id`, `/api/v1/rbac/tokens`, `/api/v1/auth/me`) and OIDC PKCE SSO (`/api/v1/auth/oidc/login`, `/callback`).
+- Added Prometheus exposition endpoint (`GET /metrics`) and OpenTelemetry span instrumentation (`core/observability.py`) without sensitive prompt or key labels.
+- Added scoped budget quotas (`provider`/`agent`/`session`/`tenant`, soft & hard USD caps) and SSRF-validated webhook alerts (`core/alerts.py`, `/api/v1/budgets/quotas`, `/api/v1/alerts/webhooks`).
+- Added declarative YAML/JSON policy bundle preview, versioned apply, and rollback (`/api/v1/policies/effective`, `/preview`, `/apply`, `/rollback/{version_id}`).
+- Added median-anchored advisory anomaly detection (`GET /api/v1/analytics/anomalies`), custom provider plugin loader (`/api/v1/plugins`), upstream `/models` discovery sync (`POST /api/v1/providers/{id}/test` and `/discover-models`), and opt-in local semantic caching (`TG_CACHE_SEMANTIC_ENABLED=false` default).
+- Fixed dashboard mock protection chart (`index.html`), completed `editProvider(id)` (`providers.html`) and `editPolicy(id)` (`routing.html`), fixed `models.html` filter & pricing fields, fixed `requests.html` search/date filtering + CSV export, fixed `logs.html` XSS via `escapeHtml()`, and added shared `formatBytes()` + accessibility `aria-label` improvements (`base.html`).
+
+### Packaging, CI & Documentation
+- Added `src/tokenguard/__main__.py` (`python -m tokenguard`) and `[project.scripts]` (`tokenguard` console entrypoint).
+- Upgraded `.github/workflows/ci.yml` (`concurrency`, `permissions`, OSV `pip-audit`, `--cov-fail-under=60`, wheel smoke build/install) and added `.github/workflows/codeql.yml` and `.github/workflows/dependency-review.yml`.
+- Added [docs/API.md](docs/API.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md), [docs/PROVIDER_PLUGINS.md](docs/PROVIDER_PLUGINS.md), [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md), and [UPGRADE_REPORT.md](UPGRADE_REPORT.md).
+
 ## [0.1.2] - 2026-12-06 (Final Security & Reliability Hardening)
 
 ### Security & Data Integrity
@@ -41,4 +73,4 @@
 - Added `correlation_id` filtering on `GET /api/v1/requests`, real `status_counts` and `time_series` on `GET /api/v1/analytics/summary`, and HITL approve/reject/resume controls in `protection.html`.
 
 ## [0.1.0] - 2026-12-06
-- Initial SQLAlchemy 1.4 Windows 11/AppLocker compatibility release, encrypted `SecretVault`, admin auth, core pipeline engines, and initial smoke/integration suite.
+- Initial Windows 11/AppLocker compatibility release, encrypted `SecretVault`, admin auth, core pipeline engines, and initial smoke/integration suite.
