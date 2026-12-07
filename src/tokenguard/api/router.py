@@ -423,6 +423,7 @@ async def update_provider(
     for key, value in update_data.items():
         setattr(provider, key, value)
 
+    await cache_engine.invalidate_all_active(session, reason="provider_updated")
     await session.commit()
     await session.refresh(provider)
     return _provider_to_response(provider)
@@ -525,6 +526,7 @@ async def update_model(
         raise HTTPException(status_code=404, detail="Model not found")
     for k, v in data.model_dump(exclude_unset=True).items():
         setattr(model, k, v)
+    await cache_engine.invalidate_all_active(session, reason="model_updated")
     await session.commit()
     await session.refresh(model)
     return ModelResponse(
@@ -603,6 +605,7 @@ async def update_routing_policy(
         raise HTTPException(status_code=404, detail="Routing policy not found")
     for k, v in data.model_dump(exclude_unset=True).items():
         setattr(policy, k, v)
+    await cache_engine.invalidate_all_active(session, reason="routing_policy_updated")
     await session.commit()
     await session.refresh(policy)
     return RoutingPolicyResponse(

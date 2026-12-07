@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from datetime import UTC, datetime
 from typing import Any
@@ -30,9 +31,45 @@ class HITLOwnershipError(PermissionError):
 
 
 class HITLManager:
-    """Manages pending protection approvals, expiry, idempotency, audit logs, and recovery."""
+    """Manages pending protection approvals, async pause/resume waiters, expiry, idempotency, and audit logs."""
 
     DEFAULT_TTL_SECONDS = 3600
+
+    def __init__(self) -> None:
+        self._waiters: dict[str, tuple[asyncio.Event, str | None]] = {}
+
+    def register_waiter(self, event_id: str) -> None:
+        """Register an in-flight asyncio.Event waiter for a paused request."""
+        if event_id not in self._waiters:
+            self._waiters[event_id] = (asyncio.Event(), None)
+
+    async def wait_for_decision(self, event_id: str, timeout_seconds: float) -> str:
+        """Hold an in-flight request until approved/rejected/dismissed or timeout."""
+        self.register_waiter(event_id)
+        ev, _ = self._waiters[event_id]
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=max(0.05, timeout_seconds))
+        except TimeoutError:
+            return "timeout"
+        else:
+            _, outcome = self._waiters.get(event_id, (ev, None))
+            return outcome or "timeout"
+        finally:
+            self._waiters.pop(event_id, None)
+
+    def _notify_waiter(self, event_id: str, decision: str) -> None:
+        entry = self._waiters.get(event_id)
+        if entry is not None:
+            ev, current = entry
+            if current is None:
+                self._waiters[event_id] = (ev, decision)
+                ev.set()
+
+    def reset_waiters(self) -> None:
+        """Release and clear all pending waiters (used between tests/lifecycles)."""
+        for ev, _ in self._waiters.values():
+            ev.set()
+        self._waiters.clear()
 
     async def expire_stale_events(
         self,
@@ -143,6 +180,7 @@ class HITLManager:
             session_tag=event.session_tag,
         )
         await session.flush()
+        self._notify_waiter(event.id, normalized)
         return {
             "id": event.id,
             "resolved": event.resolved,

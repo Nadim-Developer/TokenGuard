@@ -64,9 +64,14 @@ def serve(host: str | None, port: int | None, dashboard_port: int | None, reload
 @click.option("--port", default=8081, type=int, help="Dashboard port")
 @click.option("--reload", is_flag=True, help="Enable auto-reload")
 def dashboard(host: str, port: int, reload: bool) -> None:
-    """Start only the dashboard server."""
+    """Start TokenGuard server focused on dashboard access."""
+    settings = get_settings()
+    if settings.security.bind_localhost_only and not _is_loopback_host(host):
+        raise click.ClickException(
+            f"Refusing to bind dashboard to non-loopback host '{host}' while security.bind_localhost_only=True"
+        )
     uvicorn.run(
-        "tokenguard.dashboard.router:app",
+        "tokenguard.main:app",
         host=host,
         port=port,
         reload=reload,
@@ -135,10 +140,24 @@ def backup_db() -> None:
     """Create a consistent SQLite backup in the backups directory."""
     import asyncio
 
-    from tokenguard.storage.database import backup_database
+    from tokenguard.storage.database import backup_database, verify_database_integrity
 
     dest = asyncio.run(backup_database())
-    click.echo(f"Database backed up to: {dest}")
+    ok, status = asyncio.run(verify_database_integrity(dest))
+    click.echo(f"Database backed up to: {dest} (integrity={status}, valid={ok})")
+
+
+@cli.command()
+@click.argument("backup_path", type=click.Path(exists=True, dir_okay=False))
+def restore_db(backup_path: str) -> None:
+    """Verify and restore SQLite database from a verified backup file."""
+    import asyncio
+    from pathlib import Path
+
+    from tokenguard.storage.database import restore_database
+
+    dest = asyncio.run(restore_database(Path(backup_path)))
+    click.echo(f"Database restored successfully to: {dest}")
 
 
 @cli.command()

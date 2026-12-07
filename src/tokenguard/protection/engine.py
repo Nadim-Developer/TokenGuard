@@ -50,10 +50,12 @@ class ProtectionEngine:
         self._emergency_stop_override = None
 
     async def is_emergency_stopped(self, session: AsyncSession) -> bool:
-        if self._emergency_stop_override is not None:
-            return self._emergency_stop_override
         setting = await session.get(Setting, EMERGENCY_STOP_KEY)
-        return bool(setting and setting.value.lower() in ("1", "true", "yes"))
+        if setting is not None:
+            stopped = setting.value.lower() in ("1", "true", "yes")
+            self._emergency_stop_override = stopped
+            return stopped
+        return bool(self._emergency_stop_override)
 
     async def set_emergency_stop(self, session: AsyncSession, stopped: bool) -> None:
         self._emergency_stop_override = stopped

@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import re
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -14,6 +15,7 @@ from typing import Any, cast
 
 from sqlalchemy import asc, delete, func, select
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.config.settings import get_settings
@@ -187,9 +189,14 @@ class CacheEngine:
             "estimated_cost_usd": float(estimated_cost_usd) if estimated_cost_usd is not None else None,
         }
         payload_path = self._entry_path(key_hash)
-        tmp_path = payload_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-        tmp_path.replace(payload_path)
+        tmp_path = payload_path.with_name(f".{key_hash}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            tmp_path.replace(payload_path)
+        finally:
+            with contextlib.suppress(OSError):
+                if tmp_path.exists():
+                    tmp_path.unlink()
 
         now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=settings.storage.default_cache_ttl_seconds)
@@ -207,23 +214,35 @@ class CacheEngine:
             entry.invalidated_at = None
             entry.invalidation_reason = None
         else:
-            session.add(
-                CacheEntry(
-                    id=str(uuid.uuid4()),
-                    key_hash=key_hash,
-                    scope=scope,
-                    model_id=model_id,
-                    request_method=method.upper(),
-                    request_path=path,
-                    request_body_hash=body_hash,
-                    relevant_params_hash=params_hash,
-                    response_status=status_code,
-                    response_body_hash=resp_hash,
-                    token_count=token_count,
-                    estimated_cost_saved_usd=estimated_cost_usd,
-                    expires_at=expires_at,
-                )
-            )
+            try:
+                async with session.begin_nested():
+                    session.add(
+                        CacheEntry(
+                            id=str(uuid.uuid4()),
+                            key_hash=key_hash,
+                            scope=scope,
+                            model_id=model_id,
+                            request_method=method.upper(),
+                            request_path=path,
+                            request_body_hash=body_hash,
+                            relevant_params_hash=params_hash,
+                            response_status=status_code,
+                            response_body_hash=resp_hash,
+                            token_count=token_count,
+                            estimated_cost_saved_usd=estimated_cost_usd,
+                            expires_at=expires_at,
+                        )
+                    )
+                    await session.flush()
+            except IntegrityError:
+                res2 = await session.execute(select(CacheEntry).where(CacheEntry.key_hash == key_hash))
+                existing = res2.scalar_one_or_none()
+                if existing:
+                    existing.response_status = status_code
+                    existing.response_body_hash = resp_hash
+                    existing.expires_at = expires_at
+                    existing.invalidated_at = None
+                    existing.invalidation_reason = None
         await session.flush()
         await self.enforce_size_limit(session)
         return key_hash
@@ -284,6 +303,20 @@ class CacheEngine:
         self._unlink_file(key_hash)
         await session.flush()
         return True
+
+    async def invalidate_all_active(self, session: AsyncSession, reason: str = "config_changed") -> int:
+        """Invalidate all currently active cache entries after provider/model/routing changes."""
+        res = await session.execute(select(CacheEntry).where(CacheEntry.invalidated_at.is_(None)))
+        now = datetime.now(UTC)
+        count = 0
+        for entry in res.scalars().all():
+            entry.invalidated_at = now
+            entry.invalidation_reason = reason
+            self._unlink_file(entry.key_hash)
+            count += 1
+        if count:
+            await session.flush()
+        return count
 
     async def clear_all(self, session: AsyncSession) -> int:
         res = cast(CursorResult[Any], await session.execute(delete(CacheEntry)))

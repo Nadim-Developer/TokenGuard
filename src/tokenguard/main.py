@@ -9,9 +9,13 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from tokenguard.config.settings import get_settings
 from tokenguard.core.logging import get_logger, setup_logging
+from tokenguard.hitl.manager import hitl_manager
+from tokenguard.protection.engine import protection_engine
+from tokenguard.providers.base import circuit_breaker
 from tokenguard.proxy.middleware import (
     ConcurrencyLimitMiddleware,
     CorrelationIdMiddleware,
@@ -20,7 +24,7 @@ from tokenguard.proxy.middleware import (
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
 )
-from tokenguard.storage.database import close_database, init_database
+from tokenguard.storage.database import close_database, get_engine, init_database
 
 logger = get_logger(__name__)
 
@@ -47,6 +51,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Shutdown
     logger.info("Shutting down TokenGuard")
+    hitl_manager.reset_waiters()
+    protection_engine.reset_runtime_state()
+    circuit_breaker.reset()
     await close_database()
     logger.info("Database connections closed")
 
@@ -94,9 +101,14 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/health/ready")
-    async def readiness_check() -> dict[str, Any]:
-        # TODO: Check database, provider connections
-        return {"status": "ready"}
+    async def readiness_check() -> JSONResponse:
+        try:
+            async with get_engine().connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        except Exception as exc:
+            logger.warning("Readiness check failed", error=str(exc))
+            return JSONResponse(status_code=503, content={"status": "unready", "database": "error"})
+        return JSONResponse(status_code=200, content={"status": "ready", "database": "ok"})
 
     @app.get("/health/live")
     async def liveness_check() -> dict[str, Any]:

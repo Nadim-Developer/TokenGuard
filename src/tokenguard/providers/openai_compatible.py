@@ -9,7 +9,15 @@ from urllib.parse import urlparse
 
 import httpx
 
-from tokenguard.providers.base import ProviderAdapter, ProviderRequest, ProviderResponse, adapter_registry
+from tokenguard.providers.base import (
+    ProviderAdapter,
+    ProviderRequest,
+    ProviderResponse,
+    UpstreamInvalidResponseError,
+    adapter_registry,
+)
+
+_HTTP_BAD_REQUEST = 400
 
 
 def _sanitize_outgoing_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -94,8 +102,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             try:
                 parsed = response.json()
                 data = parsed if isinstance(parsed, dict) else {"data": parsed}
-            except (ValueError, json.JSONDecodeError):
-                data = {"error": {"message": response.text}}
+            except (ValueError, json.JSONDecodeError) as exc:
+                if response.status_code < _HTTP_BAD_REQUEST:
+                    raise UpstreamInvalidResponseError(f"Malformed JSON from upstream provider: {exc}") from exc
+                data = {"error": {"message": response.text[:1000]}}
 
         prompt_tokens = None
         completion_tokens = None
@@ -129,8 +139,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         return "models"
 
     def parse_models_response(self, response: httpx.Response) -> list[dict[str, Any]]:
-        data = response.json()
-        return data.get("data", []) if isinstance(data, dict) else []
+        try:
+            data = response.json()
+        except (ValueError, json.JSONDecodeError):
+            return []
+        return data.get("data", []) if isinstance(data, dict) and isinstance(data.get("data"), list) else []
 
 
 class AnthropicAdapter(ProviderAdapter):
@@ -258,8 +271,10 @@ class AnthropicAdapter(ProviderAdapter):
             try:
                 parsed = response.json()
                 data = parsed if isinstance(parsed, dict) else {"data": parsed}
-            except (ValueError, json.JSONDecodeError):
-                data = {"error": {"message": response.text}}
+            except (ValueError, json.JSONDecodeError) as exc:
+                if response.status_code < _HTTP_BAD_REQUEST:
+                    raise UpstreamInvalidResponseError(f"Malformed JSON from upstream provider: {exc}") from exc
+                data = {"error": {"message": response.text[:1000]}}
 
         prompt_tokens = None
         completion_tokens = None
@@ -268,8 +283,21 @@ class AnthropicAdapter(ProviderAdapter):
         if data and isinstance(data.get("usage"), dict):
             usage = data["usage"]
             prompt_tokens = usage.get("input_tokens")
+            if prompt_tokens is None:
+                prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("output_tokens")
-            total_tokens = (prompt_tokens or 0) + (completion_tokens or 0)
+            if completion_tokens is None:
+                completion_tokens = usage.get("completion_tokens")
+            if prompt_tokens is not None or completion_tokens is not None:
+                total_tokens = (prompt_tokens or 0) + (completion_tokens or 0)
+
+        if (
+            data is not None
+            and response.status_code < _HTTP_BAD_REQUEST
+            and "choices" not in data
+            and isinstance(data.get("content"), list)
+        ):
+            data = self._normalize_anthropic_message(data, prompt_tokens, completion_tokens, total_tokens)
 
         return ProviderResponse(
             status_code=response.status_code,
@@ -280,6 +308,61 @@ class AnthropicAdapter(ProviderAdapter):
             total_tokens=total_tokens,
         )
 
+    @staticmethod
+    def _normalize_anthropic_message(
+        data: dict[str, Any],
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        total_tokens: int | None,
+    ) -> dict[str, Any]:
+        """Convert Anthropic /v1/messages JSON payload into OpenAI ChatCompletion shape."""
+        text_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        for block in data.get("content", []):
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text" and isinstance(block.get("text"), str):
+                text_parts.append(block["text"])
+            elif btype == "tool_use":
+                raw_input = block.get("input", {})
+                tool_calls.append(
+                    {
+                        "id": block.get("id", "call_1"),
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name", ""),
+                            "arguments": json.dumps(raw_input) if not isinstance(raw_input, str) else raw_input,
+                        },
+                    }
+                )
+
+        stop_map = {
+            "end_turn": "stop",
+            "stop_sequence": "stop",
+            "max_tokens": "length",
+            "tool_use": "tool_calls",
+        }
+        finish_reason = stop_map.get(str(data.get("stop_reason") or "end_turn"), "stop")
+        msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": "\n".join(text_parts) if text_parts else None,
+        }
+        if tool_calls:
+            msg["tool_calls"] = tool_calls
+
+        return {
+            "id": data.get("id", "msg_anthropic"),
+            "object": "chat.completion",
+            "model": data.get("model", ""),
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+            "usage": {
+                "prompt_tokens": prompt_tokens or 0,
+                "completion_tokens": completion_tokens or 0,
+                "total_tokens": total_tokens or 0,
+            },
+        }
+
     async def parse_streaming_response(self, response: httpx.Response) -> AsyncIterator[bytes]:
         async for chunk in response.aiter_bytes():
             yield chunk
@@ -288,8 +371,11 @@ class AnthropicAdapter(ProviderAdapter):
         return "models"
 
     def parse_models_response(self, response: httpx.Response) -> list[dict[str, Any]]:
-        data = response.json()
-        return data.get("data", []) if isinstance(data, dict) else []
+        try:
+            data = response.json()
+        except (ValueError, json.JSONDecodeError):
+            return []
+        return data.get("data", []) if isinstance(data, dict) and isinstance(data.get("data"), list) else []
 
 
 class AzureOpenAIAdapter(OpenAICompatibleAdapter):

@@ -31,7 +31,9 @@ class RoutingEngine:
             return [], RoutingDecision.ERROR
 
         healthy = [p for p in all_enabled if not circuit_breaker.is_open(p.id)]
-        pool = healthy if healthy else all_enabled
+        if not healthy:
+            return [], RoutingDecision.ERROR
+        pool = healthy
         pool.sort(key=lambda p: (0 if p.status == ProviderStatus.ACTIVE else 1, -p.priority))
 
         # Load enabled model catalog entries for capability & context-window checks

@@ -128,6 +128,15 @@ class ProviderSettings(BaseSettings):
     max_response_bytes: int = 25 * 1024 * 1024
 
 
+class ProtectionSettings(BaseSettings):
+    """Agent protection and HITL defaults."""
+
+    model_config = SettingsConfigDict(env_prefix="TG_PROTECTION_", extra="ignore")
+
+    hitl_wait_timeout_seconds: int = 0
+    hitl_default_ttl_seconds: int = 3600
+
+
 class Settings(BaseSettings):
     """Main application settings."""
 
@@ -150,10 +159,15 @@ class Settings(BaseSettings):
     security: SecuritySettings = Field(default_factory=SecuritySettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     provider: ProviderSettings = Field(default_factory=ProviderSettings)
+    protection: ProtectionSettings = Field(default_factory=ProtectionSettings)
 
     @model_validator(mode="after")
     def enforce_localhost_binding(self) -> Settings:
-        """Prevent accidental exposure on non-loopback interfaces when bind_localhost_only is enabled."""
+        """Prevent accidental exposure on non-loopback interfaces and disallow unsupported multi-worker mode."""
+        if self.proxy.workers != 1:
+            raise ValueError(
+                "proxy.workers > 1 is unsupported with process-local rate limiters, circuit breakers, and HITL state"
+            )
         if self.security.bind_localhost_only:
             for host_name, host_val in (("proxy.host", self.proxy.host), ("dashboard.host", self.dashboard.host)):
                 if not _is_loopback_host(host_val):

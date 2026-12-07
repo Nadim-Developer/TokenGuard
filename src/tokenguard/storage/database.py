@@ -74,10 +74,7 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
     async with factory() as session:
         try:
             yield session
-            if session.new or session.dirty or session.deleted:
-                await session.commit()
-            elif session.in_transaction():
-                await session.rollback()
+            await session.commit()
         except Exception:
             await session.rollback()
             raise
@@ -140,6 +137,63 @@ async def backup_database(backup_dir: Path | None = None) -> Path:
     import asyncio
 
     await asyncio.to_thread(_run_backup)
+    return dest_path
+
+
+async def verify_database_integrity(db_path: Path | None = None) -> tuple[bool, str]:
+    """Run SQLite PRAGMA integrity_check on the active or specified database file."""
+    settings = get_settings()
+    target = db_path
+    if target is None:
+        if "sqlite" not in settings.database.url:
+            raise RuntimeError("Integrity check helper currently supports SQLite databases only")
+        target = Path(settings.database.url.split(":///", 1)[-1]).expanduser().resolve()
+    if not target.exists():
+        return False, f"Database file not found: {target}"
+
+    def _check() -> str:
+        conn = sqlite3.connect(str(target))
+        try:
+            row = conn.execute("PRAGMA integrity_check;").fetchone()
+            return str(row[0]) if row else "unknown"
+        finally:
+            conn.close()
+
+    import asyncio
+
+    result = await asyncio.to_thread(_check)
+    return result.lower() == "ok", result
+
+
+async def restore_database(backup_path: Path) -> Path:
+    """Validate SQLite integrity of a backup file, dispose connections, and restore atomically."""
+    settings = get_settings()
+    if "sqlite" not in settings.database.url:
+        raise RuntimeError("Online restore helper currently supports SQLite databases only")
+
+    src_path = Path(backup_path).expanduser().resolve()
+    ok, status = await verify_database_integrity(src_path)
+    if not ok:
+        raise RuntimeError(f"Refusing to restore invalid backup '{src_path}': integrity_check={status}")
+
+    raw_dest = settings.database.url.split(":///", 1)[-1]
+    dest_path = Path(raw_dest).expanduser().resolve()
+    await close_database()
+
+    def _run_restore() -> None:
+        tmp_dest = dest_path.with_name(f".{dest_path.name}.restore.tmp")
+        src_conn = sqlite3.connect(str(src_path))
+        dst_conn = sqlite3.connect(str(tmp_dest))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        tmp_dest.replace(dest_path)
+
+    import asyncio
+
+    await asyncio.to_thread(_run_restore)
     return dest_path
 
 

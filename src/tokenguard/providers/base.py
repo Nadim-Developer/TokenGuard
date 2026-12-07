@@ -56,6 +56,10 @@ class ProviderCircuitOpenError(RuntimeError):
     """Raised when a provider circuit breaker is open."""
 
 
+class UpstreamInvalidResponseError(RuntimeError):
+    """Raised when a 2xx/3xx upstream provider returns malformed or non-JSON payload."""
+
+
 class ProviderCircuitBreaker:
     """Thread-safe per-provider failure circuit breaker with cooldown recovery."""
 
@@ -282,6 +286,27 @@ class ProviderAdapter(ABC):
             return False, f"HTTP {response.status_code}"
 
     @staticmethod
+    def _is_retry_safe(
+        http_request: httpx.Request,
+        provider: Provider,
+        status_code: int | None = None,
+        exc: Exception | None = None,
+    ) -> bool:
+        method = http_request.method.upper()
+        if method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE"):
+            return True
+        if any(
+            k.lower() in ("idempotency-key", "x-idempotency-key", "x-tokenguard-retry-safe")
+            for k in http_request.headers
+        ):
+            return True
+        if isinstance(provider.config, dict) and provider.config.get("allow_post_retries") is True:
+            return True
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return True
+        return status_code in (429, 503)
+
+    @staticmethod
     def _retry_delay_seconds(attempt: int, backoff: float, response: httpx.Response | None = None) -> float:
         if response is not None:
             retry_after = response.headers.get("retry-after")
@@ -320,7 +345,11 @@ class ProviderAdapter(ABC):
                     if _HTTP_REDIRECT_MIN <= response.status_code <= _HTTP_REDIRECT_MAX:
                         await response.aclose()
                         raise RuntimeError(f"Blocked upstream redirect HTTP {response.status_code}")
-                    if response.status_code in retry_statuses and attempt < max_retries:
+                    if (
+                        response.status_code in retry_statuses
+                        and attempt < max_retries
+                        and self._is_retry_safe(http_request, self.provider, status_code=response.status_code)
+                    ):
                         delay = self._retry_delay_seconds(attempt, backoff, response)
                         await response.aclose()
                         await asyncio.sleep(delay)
@@ -343,7 +372,11 @@ class ProviderAdapter(ABC):
                     raise RuntimeError(f"Blocked upstream redirect HTTP {response.status_code}")
                 if len(response.content) > max_response_bytes:
                     raise RuntimeError(f"Upstream response exceeded max_response_bytes ({max_response_bytes})")
-                if response.status_code in retry_statuses and attempt < max_retries:
+                if (
+                    response.status_code in retry_statuses
+                    and attempt < max_retries
+                    and self._is_retry_safe(http_request, self.provider, status_code=response.status_code)
+                ):
                     await asyncio.sleep(self._retry_delay_seconds(attempt, backoff, response))
                     continue
                 if response.status_code >= _HTTP_SERVER_ERROR:
@@ -356,7 +389,7 @@ class ProviderAdapter(ABC):
             except httpx.TransportError as exc:
                 last_exc = exc
                 circuit_breaker.record_failure(self.provider.id)
-                if attempt < max_retries:
+                if attempt < max_retries and self._is_retry_safe(http_request, self.provider, exc=exc):
                     await asyncio.sleep(self._retry_delay_seconds(attempt, backoff))
                     continue
                 raise RuntimeError(redact_secret_text(str(exc))) from exc

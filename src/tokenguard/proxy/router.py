@@ -18,12 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.analytics.engine import analytics_engine
 from tokenguard.cache.engine import cache_engine
+from tokenguard.config.settings import get_settings
 from tokenguard.core.context import get_request_context
 from tokenguard.core.logging import get_logger
 from tokenguard.core.security import SecretVaultError, hash_auth_scope, redact_secret_text
+from tokenguard.hitl.manager import hitl_manager
 from tokenguard.optimization.engine import estimate_tokens, optimization_engine
 from tokenguard.protection.engine import protection_engine
-from tokenguard.providers.base import ProviderRequest, adapter_registry
+from tokenguard.providers.base import ProviderRequest, UpstreamInvalidResponseError, adapter_registry
 from tokenguard.providers.openai_compatible import CustomOpenAIAdapter  # noqa: F401 - ensures registry init
 from tokenguard.routing.engine import routing_engine
 from tokenguard.storage.database import get_db, get_session
@@ -274,28 +276,73 @@ async def proxy_request(
             "event_id": protection.event_id,
         }
         if not protection.allowed:
-            is_pause = protection.action and protection.action.value in ("pause", "require_approval")
-            request_record.status = RequestStatus.PAUSED if is_pause else RequestStatus.BLOCKED
-            request_record.error_code = "PROTECTION_TRIGGERED"
-            request_record.error_message = protection.reason
-            request_record.completed_at = datetime.now(UTC)
-            request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
-            await session.commit()
-            return Response(
-                content=json.dumps(
-                    {
-                        "error": {
-                            "message": protection.reason,
-                            "type": "protection_error",
-                            "code": protection.signal_type,
-                            "action": protection.action.value if protection.action else "block",
-                            "event_id": protection.event_id,
+            is_pause = bool(protection.action and protection.action.value in ("pause", "require_approval"))
+            wait_hdr = headers_lower.get("x-tokenguard-hitl-wait", "").strip().lower()
+            timeout_hdr = headers_lower.get("x-tokenguard-hitl-timeout", "").strip()
+            default_wait = get_settings().protection.hitl_wait_timeout_seconds
+            wait_seconds = 0.0
+            if wait_hdr in ("1", "true", "yes"):
+                try:
+                    wait_seconds = float(timeout_hdr) if timeout_hdr else float(default_wait or 30)
+                except ValueError:
+                    wait_seconds = float(default_wait or 30)
+            elif default_wait > 0 and wait_hdr not in ("0", "false", "no"):
+                wait_seconds = float(default_wait)
+
+            if is_pause and wait_seconds > 0 and protection.event_id:
+                request_record.status = RequestStatus.PAUSED
+                request_record.error_code = "HITL_PENDING"
+                request_record.error_message = protection.reason
+                hitl_manager.register_waiter(protection.event_id)
+                await session.commit()
+
+                outcome = await hitl_manager.wait_for_decision(protection.event_id, wait_seconds)
+                if outcome != "approved":
+                    request_record.status = RequestStatus.TIMEOUT if outcome == "timeout" else RequestStatus.BLOCKED
+                    request_record.error_code = "HITL_TIMEOUT" if outcome == "timeout" else "HITL_REJECTED"
+                    request_record.completed_at = datetime.now(UTC)
+                    request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+                    await session.commit()
+                    return Response(
+                        content=json.dumps(
+                            {
+                                "error": {
+                                    "message": f"HITL gate {outcome}: {protection.reason}",
+                                    "type": "protection_error",
+                                    "code": protection.signal_type,
+                                    "action": outcome,
+                                    "event_id": protection.event_id,
+                                }
+                            }
+                        ),
+                        status_code=408 if outcome == "timeout" else 403,
+                        media_type="application/json",
+                    )
+                request_record.status = RequestStatus.OPTIMIZING
+                request_record.error_code = None
+                request_record.error_message = None
+            else:
+                request_record.status = RequestStatus.PAUSED if is_pause else RequestStatus.BLOCKED
+                request_record.error_code = "PROTECTION_TRIGGERED"
+                request_record.error_message = protection.reason
+                request_record.completed_at = datetime.now(UTC)
+                request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+                await session.commit()
+                return Response(
+                    content=json.dumps(
+                        {
+                            "error": {
+                                "message": protection.reason,
+                                "type": "protection_error",
+                                "code": protection.signal_type,
+                                "action": protection.action.value if protection.action else "block",
+                                "event_id": protection.event_id,
+                            }
                         }
-                    }
-                ),
-                status_code=429 if protection.signal_type in ("loop", "frequency") else 403,
-                media_type="application/json",
-            )
+                    ),
+                    status_code=429 if protection.signal_type in ("loop", "frequency") else 403,
+                    media_type="application/json",
+                )
 
     # 2. Opt-in Optimization Engine
     request_record.status = RequestStatus.OPTIMIZING
@@ -392,6 +439,15 @@ async def proxy_request(
         request_record.selected_model = selected_model or requested_model
         request_record.routing_decision = effective_decision
         request_record.status = RequestStatus.FORWARDING
+        req_meta = dict(request_record.request_metadata or {})
+        req_meta["routing"] = {
+            "decision": effective_decision.value,
+            "selected_provider": provider.name,
+            "selected_model": request_record.selected_model,
+            "attempt_index": idx,
+            "candidates_count": len(candidates),
+        }
+        request_record.request_metadata = req_meta
 
         req_body_for_provider = dict(opt_body) if opt_body is not None else None
         if req_body_for_provider is not None and selected_model:
@@ -606,6 +662,17 @@ async def proxy_request(
                 headers=resp_headers,
                 media_type="application/json",
             )
+        except UpstreamInvalidResponseError as exc:
+            await adapter.close()
+            last_error_code = "INVALID_UPSTREAM_RESPONSE"
+            last_error = redact_secret_text(str(exc))
+            logger.warning(
+                "Candidate provider returned malformed response",
+                provider=provider.name,
+                error=last_error,
+                attempt_index=idx,
+            )
+            continue
         except Exception as exc:
             await adapter.close()
             last_error_code = type(exc).__name__

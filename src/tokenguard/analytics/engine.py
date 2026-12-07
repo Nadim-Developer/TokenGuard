@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.storage.models import AgentSession, Model, UsageEstimate
@@ -67,26 +68,33 @@ class AnalyticsEngine:
             res = await session.execute(select(AgentSession).where(AgentSession.session_tag == session_tag))
             agent_sess = res.scalar_one_or_none()
             if agent_sess is None:
-                agent_sess = AgentSession(
-                    id=str(uuid.uuid4()),
-                    session_tag=session_tag,
-                    total_requests=0,
-                    total_prompt_tokens=0,
-                    total_completion_tokens=0,
-                    total_estimated_cost_usd=Decimal("0.000000"),
-                    cache_hits=0,
-                    protection_events=0,
-                )
-                session.add(agent_sess)
-            agent_sess.total_requests = (agent_sess.total_requests or 0) + 1
-            agent_sess.total_prompt_tokens = (agent_sess.total_prompt_tokens or 0) + prompt_tokens
-            agent_sess.total_completion_tokens = (agent_sess.total_completion_tokens or 0) + completion_tokens
-            if cache_hit:
-                agent_sess.cache_hits = (agent_sess.cache_hits or 0) + 1
-            else:
-                agent_sess.total_estimated_cost_usd = (
-                    Decimal(str(agent_sess.total_estimated_cost_usd or 0)) + total_cost
-                )
+                try:
+                    async with session.begin_nested():
+                        agent_sess = AgentSession(
+                            id=str(uuid.uuid4()),
+                            session_tag=session_tag,
+                            total_requests=0,
+                            total_prompt_tokens=0,
+                            total_completion_tokens=0,
+                            total_estimated_cost_usd=Decimal("0.000000"),
+                            cache_hits=0,
+                            protection_events=0,
+                        )
+                        session.add(agent_sess)
+                        await session.flush()
+                except IntegrityError:
+                    res = await session.execute(select(AgentSession).where(AgentSession.session_tag == session_tag))
+                    agent_sess = res.scalar_one_or_none()
+            if agent_sess is not None:
+                agent_sess.total_requests = (agent_sess.total_requests or 0) + 1
+                agent_sess.total_prompt_tokens = (agent_sess.total_prompt_tokens or 0) + prompt_tokens
+                agent_sess.total_completion_tokens = (agent_sess.total_completion_tokens or 0) + completion_tokens
+                if cache_hit:
+                    agent_sess.cache_hits = (agent_sess.cache_hits or 0) + 1
+                else:
+                    agent_sess.total_estimated_cost_usd = (
+                        Decimal(str(agent_sess.total_estimated_cost_usd or 0)) + total_cost
+                    )
 
         await session.flush()
         return total_cost
