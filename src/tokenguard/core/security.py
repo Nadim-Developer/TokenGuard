@@ -11,9 +11,12 @@ import os
 import re
 import secrets
 import socket
+import threading
 import time
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -23,18 +26,48 @@ from tokenguard.config.settings import Settings, get_settings
 
 
 class SecretVaultError(RuntimeError):
-    """Raised when the encrypted SecretVault cannot be read or decrypted safely."""
+    """Raised when the encrypted SecretVault cannot be read, decrypted, or rotated safely."""
+
+
+def sanitize_log_text(value: str | None, max_len: int = 200) -> str | None:
+    """Strip CR/LF and non-printable control characters and bound length to prevent log injection."""
+    if value is None:
+        return None
+    cleaned = "".join(ch for ch in str(value) if ch >= " " and ch != "\x7f")
+    return cleaned[:max_len]
+
+
+def _write_atomic_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes with 0o600 permissions and guaranteed temp-file cleanup."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        with tmp_path.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with contextlib.suppress(OSError):
+            tmp_path.chmod(0o600)
+        tmp_path.replace(target)
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
 
 
 class SecretVault:
-    """Fernet-encrypted local secret store with atomic writes and corruption protection."""
+    """Fernet-encrypted local secret store with atomic writes, rotation, backup/restore, and corruption protection."""
 
     def __init__(self, data_dir: Path, master_key: str | None = None) -> None:
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.key_file = self.data_dir / ".master.key"
         self.store_file = self.data_dir / ".secrets.enc"
-        self._fernet = Fernet(self._load_or_create_key(master_key))
+        self._env_or_explicit_key = bool(master_key or os.environ.get("TG_SECURITY_MASTER_KEY"))
+        try:
+            self._fernet = Fernet(self._load_or_create_key(master_key))
+        except Exception as exc:
+            raise SecretVaultError("Invalid SecretVault master key configuration") from exc
 
     def _load_or_create_key(self, master_key: str | None) -> bytes:
         if master_key:
@@ -45,11 +78,7 @@ class SecretVault:
         if self.key_file.exists():
             return self.key_file.read_bytes().strip()
         key = Fernet.generate_key()
-        tmp_key = self.key_file.with_suffix(".key.tmp")
-        tmp_key.write_bytes(key)
-        with contextlib.suppress(OSError):
-            tmp_key.chmod(0o600)
-        tmp_key.replace(self.key_file)
+        _write_atomic_bytes(self.key_file, key)
         return key
 
     def _read_store(self) -> dict[str, str]:
@@ -87,14 +116,7 @@ class SecretVault:
     def _write_store(self, data: dict[str, str]) -> None:
         payload = json.dumps(data, sort_keys=True).encode("utf-8")
         encrypted = self._fernet.encrypt(payload)
-        tmp_file = self.store_file.with_suffix(".enc.tmp")
-        with tmp_file.open("wb") as handle:
-            handle.write(encrypted)
-            handle.flush()
-            os.fsync(handle.fileno())
-        with contextlib.suppress(OSError):
-            tmp_file.chmod(0o600)
-        tmp_file.replace(self.store_file)
+        _write_atomic_bytes(self.store_file, encrypted)
 
     def store_secret(self, ref: str, plaintext: str) -> str:
         """Encrypt and atomically persist a secret without clobbering unreadable vaults."""
@@ -112,13 +134,54 @@ class SecretVault:
         return self._read_store().get(ref)
 
     def delete_secret(self, ref: str | None) -> None:
-        """Delete a stored secret if present."""
+        """Delete a stored secret if present, preserving unrelated secrets."""
         if not ref:
             return
         data = self._read_store()
         if ref in data:
             del data[ref]
             self._write_store(data)
+
+    def rotate_master_key(self, new_master_key: str) -> int:
+        """Re-encrypt all secrets using a new Fernet master key without corrupting existing data."""
+        if self._env_or_explicit_key and os.environ.get("TG_SECURITY_MASTER_KEY"):
+            raise SecretVaultError(
+                "Cannot rotate file-backed master key while TG_SECURITY_MASTER_KEY is set in environment"
+            )
+        try:
+            new_fernet = Fernet(new_master_key.encode("utf-8"))
+        except Exception as exc:
+            raise SecretVaultError("Invalid new Fernet master key provided for rotation") from exc
+
+        data = self._read_store()
+        payload = json.dumps(data, sort_keys=True).encode("utf-8")
+        re_encrypted = new_fernet.encrypt(payload)
+        _write_atomic_bytes(self.key_file, new_master_key.strip().encode("utf-8"))
+        _write_atomic_bytes(self.store_file, re_encrypted)
+        self._fernet = new_fernet
+        return len(data)
+
+    def export_backup(self, dest_path: Path) -> Path:
+        """Verify vault integrity and write an encrypted backup snapshot."""
+        self._read_store()
+        raw = self.store_file.read_bytes() if self.store_file.exists() else b""
+        _write_atomic_bytes(dest_path, raw)
+        return dest_path
+
+    def restore_backup(self, src_path: Path) -> int:
+        """Validate backup decryptability before atomically restoring the vault store."""
+        if not src_path.exists():
+            raise SecretVaultError(f"SecretVault backup file not found: '{src_path}'")
+        try:
+            raw = src_path.read_bytes()
+            decrypted = self._fernet.decrypt(raw) if raw else b"{}"
+            parsed = json.loads(decrypted.decode("utf-8"))
+        except (OSError, InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SecretVaultError("Backup file cannot be decrypted or parsed with active master key") from exc
+        if not isinstance(parsed, dict):
+            raise SecretVaultError("Backup file contains unexpected payload structure")
+        _write_atomic_bytes(self.store_file, raw)
+        return len(parsed)
 
     def clear_all(self) -> None:
         """Remove all stored secrets."""
@@ -146,11 +209,7 @@ def get_admin_token(settings: Settings | None = None) -> str:
             return existing
 
     token = secrets.token_urlsafe(32)
-    tmp_file = token_file.with_suffix(".tmp")
-    tmp_file.write_text(token, encoding="utf-8")
-    with contextlib.suppress(OSError):
-        tmp_file.chmod(0o600)
-    tmp_file.replace(token_file)
+    _write_atomic_bytes(token_file, token.encode("utf-8"))
     return token
 
 
@@ -162,69 +221,137 @@ def verify_admin_token(candidate: str | None, settings: Settings | None = None) 
     return secrets.compare_digest(candidate.strip(), expected)
 
 
-def create_session_cookie(settings: Settings | None = None, ttl_seconds: int = 86400) -> str:
-    """Create a short-lived HMAC-signed admin session cookie value."""
-    expected = get_admin_token(settings)
-    expires = int(time.time()) + ttl_seconds
+_revoked_nonces: set[str] = set()
+_revoked_lock = threading.Lock()
+_MAX_REVOKED_NONCES = 10000
+
+
+def get_session_epoch(settings: Settings | None = None) -> str:
+    """Load persistent session epoch identifier used for global session revocation."""
+    cfg = settings or get_settings()
+    epoch_file = cfg.storage.data_dir / ".session_epoch"
+    if epoch_file.exists():
+        val = epoch_file.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    epoch = "1"
+    _write_atomic_bytes(epoch_file, epoch.encode("utf-8"))
+    return epoch
+
+
+def rotate_session_epoch(settings: Settings | None = None) -> str:
+    """Rotate persistent session epoch to revoke all previously issued session cookies."""
+    cfg = settings or get_settings()
+    epoch_file = cfg.storage.data_dir / ".session_epoch"
+    new_epoch = secrets.token_hex(8)
+    _write_atomic_bytes(epoch_file, new_epoch.encode("utf-8"))
+    with _revoked_lock:
+        _revoked_nonces.clear()
+    return new_epoch
+
+
+def revoke_session_cookie(cookie_val: str | None) -> None:
+    """Invalidate a specific session cookie nonce on explicit logout."""
+    if not cookie_val:
+        return
+    parts = cookie_val.split(":")
+    if len(parts) == _COOKIE_PARTS:
+        with _revoked_lock:
+            if len(_revoked_nonces) > _MAX_REVOKED_NONCES:
+                _revoked_nonces.clear()
+            _revoked_nonces.add(parts[2])
+
+
+def create_session_cookie(settings: Settings | None = None, ttl_seconds: int | None = None) -> str:
+    """Create a short-lived HMAC-signed admin session cookie bound to the active session epoch."""
+    cfg = settings or get_settings()
+    expected = get_admin_token(cfg)
+    effective_ttl = ttl_seconds if ttl_seconds is not None else cfg.security.session_ttl_seconds
+    expires = int(time.time()) + effective_ttl
+    epoch = get_session_epoch(cfg)
     nonce = secrets.token_hex(12)
-    payload = f"{expires}:{nonce}"
+    payload = f"{expires}:{epoch}:{nonce}"
     sig = hmac.new(expected.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}:{sig}"
 
 
-_COOKIE_PARTS = 3
+_COOKIE_PARTS = 4
 _WINDOW_SECONDS = 60.0
 _MIN_PRINTABLE_ORD = 32
 
 
 def verify_session_cookie(cookie_val: str | None, settings: Settings | None = None) -> bool:
-    """Verify HMAC signature and expiry of an admin session cookie."""
+    """Verify HMAC signature, epoch, revocation state, and expiry of an admin session cookie."""
     if not cookie_val:
         return False
     parts = cookie_val.split(":")
     if len(parts) != _COOKIE_PARTS:
         return False
-    expires_str, nonce, sig = parts
+    expires_str, epoch, nonce, sig = parts
     try:
         expires = int(expires_str)
     except ValueError:
         return False
     if expires < int(time.time()):
         return False
-    expected = get_admin_token(settings)
-    payload = f"{expires_str}:{nonce}"
+
+    cfg = settings or get_settings()
+    if not secrets.compare_digest(epoch, get_session_epoch(cfg)):
+        return False
+    with _revoked_lock:
+        if nonce in _revoked_nonces:
+            return False
+
+    expected = get_admin_token(cfg)
+    payload = f"{expires_str}:{epoch}:{nonce}"
     expected_sig = hmac.new(expected.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return secrets.compare_digest(sig, expected_sig)
 
 
 class LoginRateLimiter:
-    """Sliding-window brute-force limiter for admin login attempts."""
+    """Thread/async-safe sliding-window brute-force & credential-stuffing limiter."""
 
     def __init__(self) -> None:
         self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
 
-    def check_allowed(self, client_key: str, max_failures: int) -> None:
-        if max_failures <= 0:
-            return
+    def check_allowed(self, client_key: str, max_failures: int, max_global_failures: int = 60) -> None:
         now = time.monotonic()
-        dq = self._failures[client_key]
-        while dq and (now - dq[0]) > _WINDOW_SECONDS:
-            dq.popleft()
-        if len(dq) >= max_failures:
-            raise HTTPException(
-                status_code=429,
-                detail="Too many failed login attempts; retry in 60 seconds",
-                headers={"Retry-After": "60"},
-            )
+        with self._lock:
+            if max_failures > 0:
+                dq = self._failures[client_key]
+                while dq and (now - dq[0]) > _WINDOW_SECONDS:
+                    dq.popleft()
+                if len(dq) >= max_failures:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Too many failed login attempts; retry in 60 seconds",
+                        headers={"Retry-After": "60"},
+                    )
+            if max_global_failures > 0:
+                gdq = self._failures["__global__"]
+                while gdq and (now - gdq[0]) > _WINDOW_SECONDS:
+                    gdq.popleft()
+                if len(gdq) >= max_global_failures:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Too many global authentication failures; retry in 60 seconds",
+                        headers={"Retry-After": "60"},
+                    )
 
     def record_failure(self, client_key: str) -> None:
-        self._failures[client_key].append(time.monotonic())
+        now = time.monotonic()
+        with self._lock:
+            self._failures[client_key].append(now)
+            self._failures["__global__"].append(now)
 
     def record_success(self, client_key: str) -> None:
-        self._failures.pop(client_key, None)
+        with self._lock:
+            self._failures.pop(client_key, None)
 
     def reset(self) -> None:
-        self._failures.clear()
+        with self._lock:
+            self._failures.clear()
 
 
 login_rate_limiter = LoginRateLimiter()
@@ -245,7 +372,45 @@ def _parse_host_header(host_header: str, default_scheme: str) -> tuple[str, int]
     return hostname, port
 
 
-def _check_csrf_origin(request: Request) -> None:
+def _effective_scheme_and_host(request: Request, settings: Settings) -> tuple[str, str, int]:
+    """Resolve effective request (scheme, host, port) honoring trusted reverse-proxy headers."""
+    client_ip = request.client.host if request.client else ""
+    trust_proxy = bool(client_ip and client_ip in settings.security.trusted_proxies)
+
+    req_scheme = (request.url.scheme or "http").lower()
+    if trust_proxy:
+        fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if fwd_proto in ("http", "https"):
+            req_scheme = fwd_proto
+
+    host_header = ""
+    if trust_proxy:
+        host_header = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+    if not host_header:
+        host_header = request.headers.get("host", "").strip()
+
+    if host_header:
+        req_host, req_port = _parse_host_header(host_header, req_scheme)
+    else:
+        req_host = (request.url.hostname or "").lower()
+        req_port = request.url.port if request.url.port is not None else _default_port_for_scheme(req_scheme)
+
+    return req_scheme, req_host, req_port
+
+
+def should_use_secure_cookie(request: Request, settings: Settings | None = None) -> bool:
+    """Determine whether the session cookie Secure attribute should be enabled."""
+    cfg = settings or get_settings()
+    mode = cfg.security.cookie_secure_mode
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    scheme, _, _ = _effective_scheme_and_host(request, cfg)
+    return scheme == "https" or cfg.environment == "production"
+
+
+def _check_csrf_origin(request: Request, settings: Settings | None = None) -> None:
     """Enforce strict same-origin validation (scheme, host, port) for cookie-auth mutations.
 
     Compatibility policy:
@@ -272,13 +437,8 @@ def _check_csrf_origin(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Invalid Origin header")
     origin_port = parsed_origin.port if parsed_origin.port is not None else _default_port_for_scheme(origin_scheme)
 
-    req_scheme = request.url.scheme.lower() or "http"
-    host_header = request.headers.get("host", "")
-    if host_header:
-        req_host, req_port = _parse_host_header(host_header, req_scheme)
-    else:
-        req_host = (request.url.hostname or "").lower()
-        req_port = request.url.port if request.url.port is not None else _default_port_for_scheme(req_scheme)
+    cfg = settings or get_settings()
+    req_scheme, req_host, req_port = _effective_scheme_and_host(request, cfg)
 
     if (origin_scheme, origin_host, origin_port) != (req_scheme, req_host, req_port):
         raise HTTPException(
@@ -291,10 +451,21 @@ def _check_csrf_origin(request: Request) -> None:
         )
 
 
+@dataclass
+class Principal:
+    """Authenticated management caller identity and role."""
+
+    subject: str = "admin"
+    role: Literal["admin", "operator", "viewer"] = "admin"
+    tenant_id: str = "default"
+    auth_method: str = "token"
+
+
 async def require_admin(request: Request) -> None:
     """FastAPI dependency enforcing admin authentication on management APIs."""
     settings = get_settings()
     if not settings.security.require_admin_auth:
+        request.state.principal = Principal(subject="anonymous-dev", role="admin", auth_method="disabled")
         return
 
     auth_header = request.headers.get("authorization", "")
@@ -307,10 +478,12 @@ async def require_admin(request: Request) -> None:
 
     # Bearer / header-token clients are immune to ambient cookie CSRF
     if verify_admin_token(bearer_token, settings) or verify_admin_token(header_token, settings):
+        request.state.principal = Principal(subject="admin", role="admin", auth_method="token")
         return
 
     if verify_session_cookie(session_cookie, settings):
-        _check_csrf_origin(request)
+        _check_csrf_origin(request, settings)
+        request.state.principal = Principal(subject="admin", role="admin", auth_method="cookie")
         return
 
     raise HTTPException(
@@ -324,24 +497,38 @@ def _check_ip_safety(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
     host_label: str,
     allow_private: bool,
+    allow_loopback: bool,
 ) -> None:
     if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
         raise ValueError(f"Blocked provider IP address: {host_label}")
-    if not allow_private and (ip.is_private or ip.is_loopback or ip.is_reserved):
-        raise ValueError("Private/loopback provider URLs are disabled by security policy")
+    if ip.is_loopback:
+        if not (allow_private or allow_loopback):
+            raise ValueError("Private/loopback provider URLs are disabled by security policy")
+        return
+    if ip.is_reserved or (ip.is_private and not allow_private):
+        raise ValueError(
+            "Private/loopback provider URLs are disabled by security policy"
+            if ip.is_private
+            else f"Blocked provider IP address: {host_label}"
+        )
 
 
 def resolve_and_validate_host(
     host: str,
     port: int | None = None,
     allow_private: bool | None = None,
+    allow_loopback: bool | None = None,
 ) -> list[str]:
     """Resolve host to all IPv4/IPv6 targets and reject if any answer is unsafe or DNS fails."""
     settings = get_settings()
-    if allow_private is None:
-        allow_private = settings.security.allow_private_network_providers
+    eff_private = settings.security.allow_private_network_providers if allow_private is None else allow_private
+    eff_loopback = (
+        (settings.security.allow_loopback_providers if allow_private is None else False)
+        if allow_loopback is None
+        else allow_loopback
+    )
 
-    clean_host = host.strip().lower()
+    clean_host = host.strip().lower().strip("[]")
     if clean_host in ("0.0.0.0", "169.254.169.254", "metadata.google.internal"):
         raise ValueError(f"Blocked provider host: {clean_host}")
 
@@ -351,10 +538,12 @@ def resolve_and_validate_host(
         ip = None
 
     if ip is not None:
-        _check_ip_safety(ip, clean_host, allow_private)
+        _check_ip_safety(ip, clean_host, eff_private, eff_loopback)
         return [str(ip)]
 
-    if not allow_private and (clean_host == "localhost" or clean_host.endswith((".local", ".internal"))):
+    if clean_host == "localhost" and not (eff_private or eff_loopback):
+        raise ValueError("Localhost/private provider URLs are disabled by security policy")
+    if clean_host.endswith((".local", ".internal")) and not eff_private:
         raise ValueError("Localhost/private provider URLs are disabled by security policy")
 
     try:
@@ -364,9 +553,9 @@ def resolve_and_validate_host(
 
     resolved_ips: list[str] = []
     for info in infos:
-        addr_str = info[4][0].split("%")[0]
+        addr_str = str(info[4][0]).split("%")[0]
         resolved_ip = ipaddress.ip_address(addr_str)
-        _check_ip_safety(resolved_ip, f"{clean_host} ({addr_str})", allow_private)
+        _check_ip_safety(resolved_ip, f"{clean_host} ({addr_str})", eff_private, eff_loopback)
         if addr_str not in resolved_ips:
             resolved_ips.append(addr_str)
 
@@ -375,7 +564,11 @@ def resolve_and_validate_host(
     return resolved_ips
 
 
-def validate_provider_url(url: str, allow_private: bool | None = None) -> str:
+def validate_provider_url(
+    url: str,
+    allow_private: bool | None = None,
+    allow_loopback: bool | None = None,
+) -> str:
     """Validate provider base URL scheme, userinfo, literal IPs, and DNS-resolved targets."""
     cleaned = url.strip()
     if any(ch.isspace() or ord(ch) < _MIN_PRINTABLE_ORD for ch in cleaned):
@@ -390,7 +583,7 @@ def validate_provider_url(url: str, allow_private: bool | None = None) -> str:
         raise ValueError("Provider base_url must include a valid hostname")
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    resolve_and_validate_host(parsed.hostname, port=port, allow_private=allow_private)
+    resolve_and_validate_host(parsed.hostname, port=port, allow_private=allow_private, allow_loopback=allow_loopback)
     return cleaned.rstrip("/")
 
 
@@ -398,8 +591,8 @@ def hash_auth_scope(auth_header: str | None, session_tag: str | None = None, age
     """Derive a non-reversible tenant/caller isolation scope hash for caching."""
     raw_auth = (auth_header or "anonymous").strip()
     auth_digest = hashlib.sha256(raw_auth.encode("utf-8")).hexdigest()[:16]
-    session_part = (session_tag or "-").strip()[:64]
-    agent_part = (agent_tag or "-").strip()[:64]
+    session_part = sanitize_log_text(session_tag, max_len=64) or "-"
+    agent_part = sanitize_log_text(agent_tag, max_len=64) or "-"
     return f"auth:{auth_digest}|sess:{session_part}|agent:{agent_part}"
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 import uuid
 from collections import defaultdict, deque
@@ -20,6 +21,7 @@ from tokenguard.core.context import (
     set_request_context,
 )
 from tokenguard.core.logging import get_logger
+from tokenguard.core.security import redact_secret_text, sanitize_log_text
 
 logger = get_logger(__name__)
 
@@ -36,12 +38,12 @@ class CorrelationIdMiddleware(BaseHTTPMiddleware):
         self.header_name = header_name.lower()
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Get or generate correlation ID
-        correlation_id = request.headers.get(self.header_name) or str(uuid.uuid4())[:16]
+        # Sanitize and bound caller-controlled identifiers to block log injection / oversized DB fields
+        raw_corr = request.headers.get(self.header_name)
+        correlation_id = sanitize_log_text(raw_corr, max_len=64) or str(uuid.uuid4())[:16]
 
-        # Extract session/agent tags
-        session_tag = request.headers.get("x-session-tag")
-        agent_tag = request.headers.get("x-agent-tag")
+        session_tag = sanitize_log_text(request.headers.get("x-session-tag"), max_len=100)
+        agent_tag = sanitize_log_text(request.headers.get("x-agent-tag"), max_len=100)
 
         # Create request context
         ctx = create_request_context(
@@ -95,12 +97,16 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         if not ctx:
             return await call_next(request)
 
-        # Log request
+        # Log request (with sanitized/redacted query parameters)
+        safe_query = {
+            sanitize_log_text(k, max_len=64) or "": sanitize_log_text(redact_secret_text(v), max_len=128) or ""
+            for k, v in request.query_params.items()
+        }
         logger.info(
             "Request received",
             method=request.method,
-            path=request.url.path,
-            query_params=dict(request.query_params),
+            path=sanitize_log_text(request.url.path, max_len=200),
+            query_params=safe_query,
             client_ip=ctx.client_ip,
         )
 
@@ -117,18 +123,34 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Add security headers to responses."""
+    """Add modern browser and API security headers (CSP, frame, referrer, permissions)."""
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        nonce = secrets.token_urlsafe(16)
+        request.state.csp_nonce = nonce
         response = await call_next(request)
 
-        # Security headers
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
 
-        # Remove server header
+        content_type = response.headers.get("content-type", "")
+        if "text/html" in content_type.lower():
+            response.headers["Content-Security-Policy"] = (
+                f"default-src 'self'; "
+                f"script-src 'self' 'nonce-{nonce}' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; "
+                "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "img-src 'self' data:; "
+                "font-src 'self' https://cdn.jsdelivr.net data:; "
+                "connect-src 'self'; "
+                "frame-ancestors 'none'; "
+                "base-uri 'self'"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+
         if "server" in response.headers:
             del response.headers["server"]
 

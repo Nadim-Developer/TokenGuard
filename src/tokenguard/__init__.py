@@ -1,8 +1,9 @@
 """TokenGuard - AI Agent Optimization & Protection Platform."""
 
-__version__ = "0.1.0"
+from ._version import __version__
+
 __author__ = "TokenGuard Contributors"
-__email__ = "tokenguard@example.com"
+__email__ = "maintainers@tokenguard.dev"
 
 from .config.settings import Settings, get_settings
 from .core.context import RequestContext, create_request_context, get_request_context

@@ -10,9 +10,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import asc, delete, func, select
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.config.settings import get_settings
@@ -285,11 +286,11 @@ class CacheEngine:
         return True
 
     async def clear_all(self, session: AsyncSession) -> int:
-        res = await session.execute(delete(CacheEntry))
+        res = cast(CursorResult[Any], await session.execute(delete(CacheEntry)))
         for file in self._cache_dir().glob("*.json"):
             file.unlink(missing_ok=True)
         await session.flush()
-        return res.rowcount or 0
+        return int(res.rowcount or 0)
 
     async def get_stats(self, session: AsyncSession) -> dict[str, Any]:
         total_entries = (

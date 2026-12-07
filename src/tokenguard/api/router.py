@@ -9,14 +9,14 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 try:
     import psutil
 except ImportError:  # pragma: no cover
     psutil = None
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +30,10 @@ from tokenguard.core.security import (
     login_rate_limiter,
     redact_secret_text,
     require_admin,
+    revoke_session_cookie,
+    rotate_session_epoch,
+    sanitize_log_text,
+    should_use_secure_cookie,
     validate_provider_url,
     verify_admin_token,
     verify_session_cookie,
@@ -70,10 +74,14 @@ class AdminLoginRequest(BaseModel):
 
 @router.post("/auth/login")
 async def admin_login(data: AdminLoginRequest, request: Request, response: Response) -> dict[str, Any]:
-    """Authenticate dashboard session via HttpOnly cookie with brute-force rate limiting."""
+    """Authenticate dashboard session via HttpOnly cookie with brute-force & credential-stuffing protection."""
     settings = get_settings()
     client_ip = request.client.host if request.client else "unknown"
-    login_rate_limiter.check_allowed(client_ip, settings.security.auth_max_failures_per_minute)
+    login_rate_limiter.check_allowed(
+        client_ip,
+        settings.security.auth_max_failures_per_minute,
+        settings.security.auth_max_failures_global_per_minute,
+    )
     if not verify_admin_token(data.token, settings):
         login_rate_limiter.record_failure(client_ip)
         raise HTTPException(status_code=401, detail="Invalid admin token")
@@ -84,17 +92,26 @@ async def admin_login(data: AdminLoginRequest, request: Request, response: Respo
         value=cookie_val,
         httponly=True,
         samesite="strict",
-        secure=False,
-        max_age=86400,
+        secure=should_use_secure_cookie(request, settings),
+        path="/",
+        max_age=settings.security.session_ttl_seconds,
     )
     return {"authenticated": True}
 
 
 @router.post("/auth/logout")
-async def admin_logout(response: Response) -> dict[str, Any]:
-    """Clear admin session cookie."""
-    response.delete_cookie("tg_admin_session")
+async def admin_logout(request: Request, response: Response) -> dict[str, Any]:
+    """Revoke active session cookie and clear browser cookie."""
+    revoke_session_cookie(request.cookies.get("tg_admin_session"))
+    response.delete_cookie("tg_admin_session", path="/")
     return {"authenticated": False}
+
+
+@admin_router.post("/auth/rotate-sessions")
+async def rotate_sessions() -> dict[str, Any]:
+    """Invalidate all previously issued admin session cookies."""
+    new_epoch = rotate_session_epoch(get_settings())
+    return {"rotated": True, "session_epoch": new_epoch}
 
 
 @router.get("/auth/status")
@@ -117,25 +134,33 @@ async def admin_auth_status(request: Request) -> dict[str, Any]:
 
 # --- Pydantic models for API ---
 class ProviderCreate(BaseModel):
-    name: str
+    name: str = Field(..., min_length=1, max_length=100)
     type: ProviderType
-    base_url: str
-    api_key: str | None = None
+    base_url: str = Field(..., min_length=1, max_length=500)
+    api_key: str | None = Field(None, max_length=2000)
     enabled: bool = True
-    timeout_seconds: int = 60
-    max_retries: int = 2
-    priority: int = 0
-    config: dict[str, Any] = {}
+    timeout_seconds: int = Field(60, ge=1, le=300)
+    max_retries: int = Field(2, ge=0, le=3)
+    priority: int = Field(0, ge=-1000, le=1000)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        cleaned = sanitize_log_text(v.strip(), max_len=100) or ""
+        if not cleaned:
+            raise ValueError("Provider name cannot be empty")
+        return cleaned
 
 
 class ProviderUpdate(BaseModel):
-    name: str | None = None
-    base_url: str | None = None
-    api_key: str | None = None
+    name: str | None = Field(None, min_length=1, max_length=100)
+    base_url: str | None = Field(None, min_length=1, max_length=500)
+    api_key: str | None = Field(None, max_length=2000)
     enabled: bool | None = None
-    timeout_seconds: int | None = None
-    max_retries: int | None = None
-    priority: int | None = None
+    timeout_seconds: int | None = Field(None, ge=1, le=300)
+    max_retries: int | None = Field(None, ge=0, le=3)
+    priority: int | None = Field(None, ge=-1000, le=1000)
     config: dict[str, Any] | None = None
 
 
@@ -181,23 +206,23 @@ class ModelResponse(BaseModel):
 
 
 class RoutingPolicyCreate(BaseModel):
-    name: str
-    description: str | None = None
-    conditions: dict[str, Any] = {}
-    candidates: list[dict[str, Any]] = []
-    fallback_rules: dict[str, Any] = {}
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str | None = Field(None, max_length=1000)
+    conditions: dict[str, Any] = Field(default_factory=dict)
+    candidates: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    fallback_rules: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
-    priority: int = 0
+    priority: int = Field(0, ge=-1000, le=1000)
 
 
 class RoutingPolicyUpdate(BaseModel):
-    name: str | None = None
-    description: str | None = None
+    name: str | None = Field(None, min_length=1, max_length=100)
+    description: str | None = Field(None, max_length=1000)
     conditions: dict[str, Any] | None = None
-    candidates: list[dict[str, Any]] | None = None
+    candidates: list[dict[str, Any]] | None = Field(None, max_length=50)
     fallback_rules: dict[str, Any] | None = None
     enabled: bool | None = None
-    priority: int | None = None
+    priority: int | None = Field(None, ge=-1000, le=1000)
 
 
 class RoutingPolicyResponse(BaseModel):
@@ -241,39 +266,41 @@ class RequestRecordResponse(BaseModel):
 
 
 class ProtectionRuleCreate(BaseModel):
-    name: str
-    signal_type: str
-    threshold: float
-    action: str = "warn"
+    name: str = Field(..., min_length=1, max_length=100)
+    signal_type: Literal[
+        "loop", "frequency", "retry", "token_volume", "budget", "max_requests", "max_tokens", "max_duration"
+    ]
+    threshold: float = Field(..., gt=0)
+    action: Literal["observe", "warn", "throttle", "pause", "block", "require_approval"] = "warn"
     enabled: bool = True
 
 
 class ProtectionRuleUpdate(BaseModel):
     enabled: bool | None = None
-    threshold: float | None = None
-    action: str | None = None
+    threshold: float | None = Field(None, gt=0)
+    action: Literal["observe", "warn", "throttle", "pause", "block", "require_approval"] | None = None
 
 
 class HITLEventResolveRequest(BaseModel):
-    decision: str
-    resolved_by: str = "admin"
-    expected_session_tag: str | None = None
-    ttl_seconds: int = 3600
+    decision: Literal["approved", "rejected", "dismissed"]
+    resolved_by: str = Field("admin", min_length=1, max_length=100)
+    expected_session_tag: str | None = Field(None, max_length=100)
+    ttl_seconds: int = Field(3600, ge=1, le=604800)
 
 
 class CacheInvalidateRequest(BaseModel):
-    key_hash: str
-    reason: str = "manual"
+    key_hash: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field("manual", min_length=1, max_length=100)
 
 
 class SettingUpdateRequest(BaseModel):
-    value: str
-    value_type: str = "string"
+    value: str = Field(..., max_length=10000)
+    value_type: Literal["string", "int", "float", "bool", "json"] = "string"
     is_secret: bool = False
 
 
 class SessionBudgetRequest(BaseModel):
-    budget_limit_usd: float | None = None
+    budget_limit_usd: float | None = Field(None, ge=0, le=1_000_000)
 
 
 def _provider_to_response(p: Provider) -> ProviderResponse:
@@ -1122,7 +1149,7 @@ async def set_setting(
     key: str,
     payload: SettingUpdateRequest | None = Body(None),
     value: str | None = Query(None),
-    value_type: str = Query("string"),
+    value_type: Literal["string", "int", "float", "bool", "json"] = Query("string"),
     is_secret: bool = Query(False),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:

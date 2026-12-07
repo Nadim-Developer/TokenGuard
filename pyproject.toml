@@ -1,59 +1,68 @@
 [project]
 name = "tokenguard"
-version = "0.1.0"
-description = "AI Agent Optimization & Protection Platform - Local OpenAI-compatible proxy with routing, caching, and agent protection"
+version = "0.2.0"
+description = "AI Agent Optimization & Protection Platform - Local OpenAI-compatible proxy with routing, caching, RBAC, observability, and agent protection"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [
-    {name = "TokenGuard Contributors", email = "tokenguard@example.com"}
+    {name = "TokenGuard Contributors", email = "maintainers@tokenguard.dev"}
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "Operating System :: Microsoft :: Windows",
+    "Operating System :: OS Independent",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Internet :: Proxy Servers",
 ]
 dependencies = [
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.32.0",
-    "httpx>=0.28.0",
-    "pydantic>=2.10.0",
-    "pydantic-settings>=2.6.0",
-    "sqlalchemy>=1.4.54,<2.0",
-    "alembic>=1.13.3",
-    "aiosqlite>=0.20.0",
-    "greenlet>=3.0.0",
-    "jinja2>=3.1.4",
-    "aiofiles>=24.1.0",
-    "python-dotenv>=1.0.1",
-    "tiktoken>=0.8.0",
-    "tenacity>=8.5.0",
-    "structlog>=25.1.0",
-    "click>=8.1.7",
-    "rich>=13.9.0",
-    "pyyaml>=6.0.1",
-    "cryptography>=43.0.0",
-    "keyring>=25.4.0",
+    "fastapi>=0.115.0,<1.0",
+    "uvicorn[standard]>=0.32.0,<1.0",
+    "httpx>=0.28.0,<1.0",
+    "pydantic>=2.10.0,<3.0",
+    "pydantic-settings>=2.6.0,<3.0",
+    "sqlalchemy>=2.0.36,<3.0",
+    "alembic>=1.14.0,<2.0",
+    "aiosqlite>=0.20.0,<1.0",
+    "greenlet>=3.0.0,<4.0",
+    "jinja2>=3.1.4,<4.0",
+    "aiofiles>=24.1.0,<26.0",
+    "python-dotenv>=1.0.1,<2.0",
+    "tenacity>=8.5.0,<10.0",
+    "structlog>=25.1.0,<27.0",
+    "click>=8.1.7,<9.0",
+    "rich>=13.9.0,<16.0",
+    "pyyaml>=6.0.1,<7.0",
+    "cryptography>=44.0.0,<51.0",
+    "keyring>=25.4.0,<26.0",
+    "opentelemetry-api>=1.28.0,<2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Nadim-Developer/TokenGuard"
+Repository = "https://github.com/Nadim-Developer/TokenGuard"
+Issues = "https://github.com/Nadim-Developer/TokenGuard/issues"
+Changelog = "https://github.com/Nadim-Developer/TokenGuard/blob/main/CHANGELOG.md"
+Security = "https://github.com/Nadim-Developer/TokenGuard/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.24.0",
-    "pytest-cov>=6.0.0",
-    "pytest-mock>=3.14.0",
-    "httpx>=0.28.0",
+    "pytest>=8.3.0,<10.0",
+    "pytest-asyncio>=0.24.0,<2.0",
+    "pytest-cov>=6.0.0,<8.0",
+    "pytest-mock>=3.14.0,<4.0",
+    "httpx>=0.28.0,<1.0",
     "faker>=30.0.0",
-    "ruff>=0.7.0",
-    "mypy>=1.13.0",
-    "pre-commit>=3.8.0",
+    "ruff>=0.15.0,<0.18.0",
+    "mypy>=1.15.0,<3.0",
+    "pre-commit>=3.8.0,<5.0",
+    "pip-audit>=2.9.0,<3.0",
+    "types-PyYAML>=6.0.12,<7.0",
 ]
 dashboard = [
     "jinja2>=3.1.4",
@@ -102,7 +111,7 @@ show_error_codes = true
 pretty = true
 
 [[tool.mypy.overrides]]
-module = ["sqlalchemy.*", "alembic.*", "psutil.*", "tiktoken.*", "httpcore.*"]
+module = ["psutil.*", "httpcore.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -112,6 +121,12 @@ python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
 addopts = "-v --tb=short --strict-markers"
+markers = [
+    "live_provider: opt-in integration tests calling real external LLM endpoints when credentials are explicitly configured",
+]
+
+[tool.setuptools.package-data]
+tokenguard = ["dashboard/templates/*.html"]
 
 [tool.alembic]
 script_location = "alembic"

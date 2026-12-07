@@ -9,6 +9,8 @@ from typing import Any, Literal
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from tokenguard._version import __version__
+
 
 class ProxySettings(BaseSettings):
     """Proxy server configuration."""
@@ -84,8 +86,13 @@ class SecuritySettings(BaseSettings):
     require_admin_auth: bool = True
     admin_token: str = ""
     master_key: str = ""
-    allow_private_network_providers: bool = True
+    allow_private_network_providers: bool = False
+    allow_loopback_providers: bool = True
+    trusted_proxies: list[str] = Field(default_factory=list)
+    cookie_secure_mode: Literal["auto", "always", "never"] = "auto"
+    session_ttl_seconds: int = 86400
     auth_max_failures_per_minute: int = 10
+    auth_max_failures_global_per_minute: int = 60
     api_key_header: str = "authorization"
     mask_keys_in_logs: bool = True
     redact_sensitive_fields: list[str] = Field(
@@ -118,6 +125,7 @@ class ProviderSettings(BaseSettings):
     max_retries: int = 2
     retry_backoff_factor: float = 1.5
     retry_on_status: list[int] = Field(default_factory=lambda: [429, 500, 502, 503, 504])
+    max_response_bytes: int = 25 * 1024 * 1024
 
 
 class Settings(BaseSettings):
@@ -132,7 +140,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "TokenGuard"
-    app_version: str = "0.1.0"
+    app_version: str = __version__
     environment: Literal["development", "staging", "production"] = "development"
 
     proxy: ProxySettings = Field(default_factory=ProxySettings)

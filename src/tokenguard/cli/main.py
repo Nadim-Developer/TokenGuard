@@ -5,6 +5,7 @@ from __future__ import annotations
 import click
 import uvicorn
 
+from tokenguard._version import __version__
 from tokenguard.config.settings import _is_loopback_host, get_settings
 from tokenguard.core.security import get_admin_token, get_vault, validate_provider_url
 
@@ -12,7 +13,7 @@ _HTTP_OK = 200
 
 
 @click.group()
-@click.version_option(version="0.1.0", prog_name="tokenguard")
+@click.version_option(version=__version__, prog_name="tokenguard")
 def cli() -> None:
     """TokenGuard - AI Agent Optimization & Protection Platform."""
 

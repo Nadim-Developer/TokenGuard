@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import random
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable
@@ -55,41 +57,46 @@ class ProviderCircuitOpenError(RuntimeError):
 
 
 class ProviderCircuitBreaker:
-    """Simple per-provider failure circuit breaker to prevent retry storms."""
+    """Thread-safe per-provider failure circuit breaker with cooldown recovery."""
 
     def __init__(self, failure_threshold: int = 5, cooldown_seconds: float = 30.0) -> None:
         self.failure_threshold = failure_threshold
         self.cooldown_seconds = cooldown_seconds
         self._failures: dict[str, int] = {}
         self._opened_until: dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def is_open(self, provider_id: str) -> bool:
-        until = self._opened_until.get(provider_id)
-        if until is None:
-            return False
-        if time.monotonic() >= until:
-            self._opened_until.pop(provider_id, None)
-            self._failures[provider_id] = 0
-            return False
-        return True
+        with self._lock:
+            until = self._opened_until.get(provider_id)
+            if until is None:
+                return False
+            if time.monotonic() >= until:
+                self._opened_until.pop(provider_id, None)
+                self._failures[provider_id] = max(0, self.failure_threshold - 1)
+                return False
+            return True
 
     def record_success(self, provider_id: str) -> None:
-        self._failures.pop(provider_id, None)
-        self._opened_until.pop(provider_id, None)
-
-    def record_failure(self, provider_id: str) -> None:
-        count = self._failures.get(provider_id, 0) + 1
-        self._failures[provider_id] = count
-        if count >= self.failure_threshold:
-            self._opened_until[provider_id] = time.monotonic() + self.cooldown_seconds
-
-    def reset(self, provider_id: str | None = None) -> None:
-        if provider_id is None:
-            self._failures.clear()
-            self._opened_until.clear()
-        else:
+        with self._lock:
             self._failures.pop(provider_id, None)
             self._opened_until.pop(provider_id, None)
+
+    def record_failure(self, provider_id: str) -> None:
+        with self._lock:
+            count = self._failures.get(provider_id, 0) + 1
+            self._failures[provider_id] = count
+            if count >= self.failure_threshold:
+                self._opened_until[provider_id] = time.monotonic() + self.cooldown_seconds
+
+    def reset(self, provider_id: str | None = None) -> None:
+        with self._lock:
+            if provider_id is None:
+                self._failures.clear()
+                self._opened_until.clear()
+            else:
+                self._failures.pop(provider_id, None)
+                self._opened_until.pop(provider_id, None)
 
 
 circuit_breaker = ProviderCircuitBreaker()
@@ -98,8 +105,14 @@ circuit_breaker = ProviderCircuitBreaker()
 class SafeNetworkBackend(httpcore.AsyncNetworkBackend):
     """Connection-time SSRF & DNS-rebinding guard preserving TLS hostname verification."""
 
-    def __init__(self, allow_private: bool, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+    def __init__(
+        self,
+        allow_private: bool,
+        allow_loopback: bool = False,
+        inner: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
         self._allow_private = allow_private
+        self._allow_loopback = allow_loopback
         self._inner = inner or httpcore.AnyIOBackend()
 
     async def connect_tcp(
@@ -111,7 +124,12 @@ class SafeNetworkBackend(httpcore.AsyncNetworkBackend):
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         try:
-            validated_ips = resolve_and_validate_host(host, port=port, allow_private=self._allow_private)
+            validated_ips = resolve_and_validate_host(
+                host,
+                port=port,
+                allow_private=self._allow_private,
+                allow_loopback=self._allow_loopback,
+            )
         except ValueError as exc:
             raise httpcore.ConnectError(str(exc)) from exc
 
@@ -144,19 +162,27 @@ class SafeNetworkBackend(httpcore.AsyncNetworkBackend):
 class SafeHTTPTransport(httpx.AsyncHTTPTransport):
     """HTTPX AsyncHTTPTransport wired with SafeNetworkBackend to prevent DNS rebinding."""
 
-    def __init__(self, allow_private: bool, limits: httpx.Limits) -> None:
+    def __init__(
+        self,
+        allow_private: bool,
+        limits: httpx.Limits,
+        allow_loopback: bool = False,
+        ssl_context: Any | None = None,
+    ) -> None:
         super().__init__(limits=limits, trust_env=False)
-        ssl_ctx = httpx.create_ssl_context(verify=True, trust_env=False)
+        ssl_ctx = ssl_context or httpx.create_ssl_context(verify=True, trust_env=False)
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_ctx,
             max_connections=limits.max_connections,
             max_keepalive_connections=limits.max_keepalive_connections,
             keepalive_expiry=limits.keepalive_expiry,
-            network_backend=SafeNetworkBackend(allow_private=allow_private),
+            network_backend=SafeNetworkBackend(allow_private=allow_private, allow_loopback=allow_loopback),
         )
 
 
 _HTTP_OK = 200
+_HTTP_REDIRECT_MIN = 300
+_HTTP_REDIRECT_MAX = 399
 _HTTP_SERVER_ERROR = 500
 
 
@@ -217,6 +243,7 @@ class ProviderAdapter(ABC):
             target_url = validate_provider_url(self.provider.base_url or self.default_base_url)
             transport = SafeHTTPTransport(
                 allow_private=settings.security.allow_private_network_providers,
+                allow_loopback=settings.security.allow_loopback_providers,
                 limits=limits,
             )
             self._client = httpx.AsyncClient(
@@ -247,13 +274,28 @@ class ProviderAdapter(ABC):
         except Exception as e:
             return False, redact_secret_text(str(e))
         else:
+            if _HTTP_REDIRECT_MIN <= response.status_code <= _HTTP_REDIRECT_MAX:
+                return False, f"Blocked redirect HTTP {response.status_code}"
             if response.status_code == _HTTP_OK:
                 circuit_breaker.record_success(self.provider.id)
                 return True, None
             return False, f"HTTP {response.status_code}"
 
+    @staticmethod
+    def _retry_delay_seconds(attempt: int, backoff: float, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            retry_after = response.headers.get("retry-after")
+            if retry_after:
+                try:
+                    return max(0.05, min(5.0, float(retry_after)))
+                except ValueError:
+                    pass
+        base = min(4.0, 0.25 * (backoff**attempt))
+        jitter = random.uniform(0.8, 1.2)
+        return base * jitter
+
     async def forward_request(self, request: ProviderRequest) -> ProviderResponse:
-        """Forward request to provider with bounded retries and circuit breaker."""
+        """Forward request to provider with request-time SSRF validation, bounded retries, jitter, and size caps."""
         if circuit_breaker.is_open(self.provider.id):
             raise ProviderCircuitOpenError(f"Circuit breaker open for provider '{self.provider.name}'")
 
@@ -261,19 +303,27 @@ class ProviderAdapter(ABC):
         max_retries = min(max(0, self.provider.max_retries), 3)
         retry_statuses = set(settings.provider.retry_on_status)
         backoff = max(0.1, settings.provider.retry_backoff_factor)
+        max_response_bytes = max(1024, settings.provider.max_response_bytes)
         client = await self.get_client()
+        is_mock_transport = isinstance(getattr(client, "_transport", None), httpx.MockTransport)
 
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
             start_ts = time.perf_counter()
             http_request = self.prepare_request(request)
+            if not is_mock_transport:
+                validate_provider_url(str(http_request.url))
             try:
                 if request.stream:
                     response = await client.send(http_request, stream=True)
                     upstream_ms = int((time.perf_counter() - start_ts) * 1000)
-                    if response.status_code in retry_statuses and attempt < max_retries:
+                    if _HTTP_REDIRECT_MIN <= response.status_code <= _HTTP_REDIRECT_MAX:
                         await response.aclose()
-                        await asyncio.sleep(min(2.0, 0.25 * (backoff**attempt)))
+                        raise RuntimeError(f"Blocked upstream redirect HTTP {response.status_code}")
+                    if response.status_code in retry_statuses and attempt < max_retries:
+                        delay = self._retry_delay_seconds(attempt, backoff, response)
+                        await response.aclose()
+                        await asyncio.sleep(delay)
                         continue
                     if response.status_code >= _HTTP_SERVER_ERROR:
                         circuit_breaker.record_failure(self.provider.id)
@@ -283,14 +333,18 @@ class ProviderAdapter(ABC):
                         status_code=response.status_code,
                         headers=self._sanitize_response_headers(dict(response.headers)),
                         body=None,
-                        stream=self._closing_stream(response),
+                        stream=self._closing_stream(response, max_response_bytes=max_response_bytes),
                         upstream_latency_ms=upstream_ms,
                     )
 
                 response = await client.send(http_request)
                 upstream_ms = int((time.perf_counter() - start_ts) * 1000)
+                if _HTTP_REDIRECT_MIN <= response.status_code <= _HTTP_REDIRECT_MAX:
+                    raise RuntimeError(f"Blocked upstream redirect HTTP {response.status_code}")
+                if len(response.content) > max_response_bytes:
+                    raise RuntimeError(f"Upstream response exceeded max_response_bytes ({max_response_bytes})")
                 if response.status_code in retry_statuses and attempt < max_retries:
-                    await asyncio.sleep(min(2.0, 0.25 * (backoff**attempt)))
+                    await asyncio.sleep(self._retry_delay_seconds(attempt, backoff, response))
                     continue
                 if response.status_code >= _HTTP_SERVER_ERROR:
                     circuit_breaker.record_failure(self.provider.id)
@@ -303,7 +357,7 @@ class ProviderAdapter(ABC):
                 last_exc = exc
                 circuit_breaker.record_failure(self.provider.id)
                 if attempt < max_retries:
-                    await asyncio.sleep(min(2.0, 0.25 * (backoff**attempt)))
+                    await asyncio.sleep(self._retry_delay_seconds(attempt, backoff))
                     continue
                 raise RuntimeError(redact_secret_text(str(exc))) from exc
             else:
@@ -313,9 +367,15 @@ class ProviderAdapter(ABC):
             raise RuntimeError(redact_secret_text(str(last_exc))) from last_exc
         raise RuntimeError("Upstream request failed after bounded retries")
 
-    async def _closing_stream(self, response: httpx.Response) -> AsyncIterator[bytes]:
+    async def _closing_stream(
+        self, response: httpx.Response, max_response_bytes: int | None = None
+    ) -> AsyncIterator[bytes]:
+        total_bytes = 0
         try:
             async for chunk in self.parse_streaming_response(response):
+                total_bytes += len(chunk)
+                if max_response_bytes is not None and total_bytes > max_response_bytes:
+                    raise RuntimeError(f"Upstream stream exceeded max_response_bytes ({max_response_bytes})")
                 yield chunk
         finally:
             await response.aclose()

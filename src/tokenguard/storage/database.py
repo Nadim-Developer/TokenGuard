@@ -12,17 +12,17 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from tokenguard.config.settings import get_settings
 from tokenguard.storage.models import Base
 
 _engine: AsyncEngine | None = None
-_session_factory: sessionmaker | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
 def get_engine() -> AsyncEngine:
@@ -44,7 +44,7 @@ def get_engine() -> AsyncEngine:
         if is_sqlite:
 
             @event.listens_for(_engine.sync_engine, "connect")
-            def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+            def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA busy_timeout=5000;")
                 cursor.execute("PRAGMA foreign_keys=ON;")
@@ -54,16 +54,15 @@ def get_engine() -> AsyncEngine:
     return _engine
 
 
-def get_session_factory() -> sessionmaker:
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
     """Get or create the async session factory."""
     global _session_factory
     if _session_factory is None:
-        _session_factory = sessionmaker(
+        _session_factory = async_sessionmaker(
             get_engine(),
             class_=AsyncSession,
             expire_on_commit=False,
             autoflush=False,
-            future=True,
         )
     return _session_factory
 
@@ -75,7 +74,10 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
     async with factory() as session:
         try:
             yield session
-            await session.commit()
+            if session.new or session.dirty or session.deleted:
+                await session.commit()
+            elif session.in_transaction():
+                await session.rollback()
         except Exception:
             await session.rollback()
             raise

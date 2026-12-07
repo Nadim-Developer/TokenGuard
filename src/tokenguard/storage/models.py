@@ -1,14 +1,16 @@
-"""TokenGuard database models."""
+"""TokenGuard database models (SQLAlchemy 2.x DeclarativeBase ORM)."""
 
 from __future__ import annotations
 
 import enum
 import uuid
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     JSON,
     Boolean,
-    Column,
     DateTime,
     Enum,
     ForeignKey,
@@ -20,9 +22,11 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.orm import declarative_base, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-Base = declarative_base()
+
+class Base(DeclarativeBase):
+    """Base class for all ORM models."""
 
 
 class ProviderStatus(str, enum.Enum):
@@ -100,24 +104,28 @@ class Provider(Base):
 
     __tablename__ = "providers"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    name = Column(String(100), unique=True, nullable=False, index=True)
-    type = Column(Enum(ProviderType), nullable=False, default=ProviderType.CUSTOM)
-    base_url = Column(String(500), nullable=False)
-    auth_ref = Column(String(100), nullable=True, comment="Reference to secure key storage")
-    enabled = Column(Boolean, default=True, nullable=False)
-    status = Column(Enum(ProviderStatus), default=ProviderStatus.INACTIVE, nullable=False)
-    capabilities = Column(JSON, default=dict, nullable=False)
-    timeout_seconds = Column(Integer, default=60, nullable=False)
-    max_retries = Column(Integer, default=2, nullable=False)
-    priority = Column(Integer, default=0, nullable=False)
-    config = Column(JSON, default=dict, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
-    last_tested_at = Column(DateTime(timezone=True), nullable=True)
-    last_error = Column(Text, nullable=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    type: Mapped[ProviderType] = mapped_column(Enum(ProviderType), nullable=False, default=ProviderType.CUSTOM)
+    base_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    auth_ref: Mapped[str | None] = mapped_column(String(100), nullable=True, comment="Reference to secure key storage")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    status: Mapped[ProviderStatus] = mapped_column(
+        Enum(ProviderStatus), default=ProviderStatus.INACTIVE, nullable=False
+    )
+    capabilities: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    models = relationship("Model", back_populates="provider", cascade="all, delete-orphan")
+    models: Mapped[list[Model]] = relationship("Model", back_populates="provider", cascade="all, delete-orphan")
 
     __table_args__ = (Index("ix_providers_enabled_status", "enabled", "status"),)
 
@@ -127,24 +135,30 @@ class Model(Base):
 
     __tablename__ = "models"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    provider_id = Column(String(36), ForeignKey("providers.id", ondelete="CASCADE"), nullable=False, index=True)
-    model_name = Column(String(200), nullable=False)
-    display_name = Column(String(200), nullable=True)
-    capabilities = Column(JSON, default=dict, nullable=False)
-    context_limit = Column(Integer, default=4096, nullable=False)
-    max_output_tokens = Column(Integer, nullable=True)
-    supports_streaming = Column(Boolean, default=True, nullable=False)
-    supports_tools = Column(Boolean, default=False, nullable=False)
-    supports_vision = Column(Boolean, default=False, nullable=False)
-    supports_json_mode = Column(Boolean, default=False, nullable=False)
-    pricing = Column(JSON, default=dict, nullable=False, comment="Input/output pricing per 1M tokens")
-    enabled = Column(Boolean, default=True, nullable=False)
-    deprecated = Column(Boolean, default=False, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    provider_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("providers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    model_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    capabilities: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    context_limit: Mapped[int] = mapped_column(Integer, default=4096, nullable=False)
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    supports_streaming: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    supports_tools: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    supports_vision: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    supports_json_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    pricing: Mapped[dict[str, Any]] = mapped_column(
+        JSON, default=dict, nullable=False, comment="Input/output pricing per 1M tokens"
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    deprecated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
-    provider = relationship("Provider", back_populates="models")
+    provider: Mapped[Provider] = relationship("Provider", back_populates="models")
 
     __table_args__ = (
         UniqueConstraint("provider_id", "model_name", name="uq_provider_model"),
@@ -157,18 +171,22 @@ class RoutingPolicy(Base):
 
     __tablename__ = "routing_policies"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    name = Column(String(100), unique=True, nullable=False, index=True)
-    description = Column(Text, nullable=True)
-    conditions = Column(
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conditions: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False, comment="Routing conditions (task_type, context_length, etc.)"
     )
-    candidates = Column(JSON, default=list, nullable=False, comment="Ordered list of model/provider candidates")
-    fallback_rules = Column(JSON, default=dict, nullable=False)
-    enabled = Column(Boolean, default=True, nullable=False)
-    priority = Column(Integer, default=0, nullable=False)
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+    candidates: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, default=list, nullable=False, comment="Ordered list of model/provider candidates"
+    )
+    fallback_rules: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
 
 class RequestRecord(Base):
@@ -176,62 +194,66 @@ class RequestRecord(Base):
 
     __tablename__ = "request_records"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    correlation_id = Column(String(64), unique=True, nullable=False, index=True)
-    session_tag = Column(String(100), nullable=True, index=True)
-    agent_tag = Column(String(100), nullable=True, index=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    correlation_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    session_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    agent_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
 
     # Request info
-    requested_model = Column(String(200), nullable=True)
-    selected_model = Column(String(200), nullable=True)
-    selected_provider_id = Column(
+    requested_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    selected_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    selected_provider_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("providers.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    request_path = Column(String(200), nullable=False)
-    request_method = Column(String(10), nullable=False)
+    request_path: Mapped[str] = mapped_column(String(200), nullable=False)
+    request_method: Mapped[str] = mapped_column(String(10), nullable=False)
 
     # Status and timing
-    status = Column(Enum(RequestStatus), default=RequestStatus.RECEIVED, nullable=False, index=True)
-    routing_decision = Column(Enum(RoutingDecision), nullable=True)
-    started_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
-    completed_at = Column(DateTime(timezone=True), nullable=True)
-    latency_ms = Column(Integer, nullable=True)
-    upstream_latency_ms = Column(Integer, nullable=True)
+    status: Mapped[RequestStatus] = mapped_column(
+        Enum(RequestStatus), default=RequestStatus.RECEIVED, nullable=False, index=True
+    )
+    routing_decision: Mapped[RoutingDecision | None] = mapped_column(Enum(RoutingDecision), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    upstream_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Token usage
-    prompt_tokens = Column(Integer, nullable=True)
-    completion_tokens = Column(Integer, nullable=True)
-    total_tokens = Column(Integer, nullable=True)
-    cached_tokens = Column(Integer, nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cached_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Cost estimation
-    estimated_cost_usd = Column(Numeric(10, 6), nullable=True)
-    pricing_version = Column(String(50), nullable=True)
+    estimated_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 6), nullable=True)
+    pricing_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # Cache
-    cache_status = Column(Enum(CacheStatus), nullable=True)
-    cache_key_hash = Column(String(64), nullable=True)
+    cache_status: Mapped[CacheStatus | None] = mapped_column(Enum(CacheStatus), nullable=True)
+    cache_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Optimization
-    optimization_applied = Column(Boolean, default=False, nullable=False)
-    optimization_details = Column(JSON, default=dict, nullable=False)
+    optimization_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    optimization_details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
     # Protection
-    protection_triggered = Column(Boolean, default=False, nullable=False)
-    protection_action = Column(Enum(ProtectionAction), nullable=True)
-    protection_details = Column(JSON, default=dict, nullable=False)
+    protection_triggered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    protection_action: Mapped[ProtectionAction | None] = mapped_column(Enum(ProtectionAction), nullable=True)
+    protection_details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
     # Error info
-    error_code = Column(String(50), nullable=True)
-    error_message = Column(Text, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Metadata
-    request_metadata = Column(JSON, default=dict, nullable=False)
-    response_metadata = Column(JSON, default=dict, nullable=False)
+    request_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    response_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
-    selected_provider = relationship("Provider")
+    selected_provider: Mapped[Provider | None] = relationship("Provider")
 
     __table_args__ = (
         Index("ix_request_records_started_status", "started_at", "status"),
@@ -245,17 +267,23 @@ class UsageEstimate(Base):
 
     __tablename__ = "usage_estimates"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    request_id = Column(String(36), ForeignKey("request_records.id", ondelete="CASCADE"), nullable=False, index=True)
-    input_tokens = Column(Integer, nullable=False)
-    output_tokens = Column(Integer, nullable=False)
-    input_price_per_million = Column(Numeric(10, 4), nullable=False)
-    output_price_per_million = Column(Numeric(10, 4), nullable=False)
-    estimated_cost_usd = Column(Numeric(10, 6), nullable=False)
-    pricing_source = Column(String(100), nullable=False, comment="Source of pricing data")
-    pricing_date = Column(DateTime(timezone=True), nullable=False, comment="Date pricing was retrieved")
-    estimate_quality = Column(String(20), default="estimated", nullable=False, comment="observed|estimated|approximate")
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    request_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("request_records.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    input_price_per_million: Mapped[Decimal] = mapped_column(Numeric(10, 4), nullable=False)
+    output_price_per_million: Mapped[Decimal] = mapped_column(Numeric(10, 4), nullable=False)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), nullable=False)
+    pricing_source: Mapped[str] = mapped_column(String(100), nullable=False, comment="Source of pricing data")
+    pricing_date: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, comment="Date pricing was retrieved"
+    )
+    estimate_quality: Mapped[str] = mapped_column(
+        String(20), default="estimated", nullable=False, comment="observed|estimated|approximate"
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (Index("ix_usage_estimates_request", "request_id"),)
 
@@ -265,24 +293,30 @@ class ProtectionEvent(Base):
 
     __tablename__ = "protection_events"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    request_id = Column(String(36), ForeignKey("request_records.id", ondelete="SET NULL"), nullable=True, index=True)
-    session_tag = Column(String(100), nullable=True, index=True)
-    agent_tag = Column(String(100), nullable=True, index=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    request_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("request_records.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    session_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    agent_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
 
-    signal_type = Column(String(50), nullable=False, comment="loop|retry|token_volume|budget|frequency")
-    threshold_value = Column(Numeric(10, 2), nullable=False)
-    actual_value = Column(Numeric(10, 2), nullable=False)
-    action = Column(Enum(ProtectionAction), nullable=False)
-    reason = Column(Text, nullable=False)
-    details = Column(JSON, default=dict, nullable=False)
+    signal_type: Mapped[str] = mapped_column(
+        String(50), nullable=False, comment="loop|retry|token_volume|budget|frequency"
+    )
+    threshold_value: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    actual_value: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    action: Mapped[ProtectionAction] = mapped_column(Enum(ProtectionAction), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
-    resolved = Column(Boolean, default=False, nullable=False)
-    resolved_at = Column(DateTime(timezone=True), nullable=True)
-    resolved_by = Column(String(100), nullable=True)
-    resolution_action = Column(String(50), nullable=True)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    resolution_action: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
 
     __table_args__ = (Index("ix_protection_events_session_created", "session_tag", "created_at"),)
 
@@ -292,34 +326,36 @@ class CacheEntry(Base):
 
     __tablename__ = "cache_entries"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    key_hash = Column(String(64), unique=True, nullable=False, index=True)
-    scope = Column(String(100), nullable=False, default="global", index=True)
-    model_id = Column(String(36), ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
-    policy_version = Column(String(50), nullable=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    scope: Mapped[str] = mapped_column(String(100), nullable=False, default="global", index=True)
+    model_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    policy_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # Request fingerprint components
-    request_method = Column(String(10), nullable=False)
-    request_path = Column(String(200), nullable=False)
-    request_body_hash = Column(String(64), nullable=False)
-    relevant_params_hash = Column(String(64), nullable=False)
+    request_method: Mapped[str] = mapped_column(String(10), nullable=False)
+    request_path: Mapped[str] = mapped_column(String(200), nullable=False)
+    request_body_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    relevant_params_hash: Mapped[str] = mapped_column(String(64), nullable=False)
 
     # Response reference
-    response_status = Column(Integer, nullable=False)
-    response_body_hash = Column(String(64), nullable=False)
-    response_headers_hash = Column(String(64), nullable=True)
+    response_status: Mapped[int] = mapped_column(Integer, nullable=False)
+    response_body_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_headers_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Metrics
-    hit_count = Column(Integer, default=0, nullable=False)
-    last_hit_at = Column(DateTime(timezone=True), nullable=True)
-    token_count = Column(Integer, nullable=True)
-    estimated_cost_saved_usd = Column(Numeric(10, 6), nullable=True)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    token_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_cost_saved_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 6), nullable=True)
 
     # Lifecycle
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
-    invalidated_at = Column(DateTime(timezone=True), nullable=True)
-    invalidation_reason = Column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invalidation_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     __table_args__ = (
         Index("ix_cache_entries_scope_expires", "scope", "expires_at"),
@@ -332,12 +368,16 @@ class Setting(Base):
 
     __tablename__ = "settings"
 
-    key = Column(String(100), primary_key=True)
-    value = Column(Text, nullable=False)
-    value_type = Column(String(20), default="string", nullable=False, comment="string|int|float|bool|json")
-    description = Column(Text, nullable=True)
-    is_secret = Column(Boolean, default=False, nullable=False)
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    value_type: Mapped[str] = mapped_column(
+        String(20), default="string", nullable=False, comment="string|int|float|bool|json"
+    )
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_secret: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
 
 class AgentSession(Base):
@@ -345,24 +385,24 @@ class AgentSession(Base):
 
     __tablename__ = "agent_sessions"
 
-    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    session_tag = Column(String(100), unique=True, nullable=False, index=True)
-    source_adapter = Column(String(100), nullable=True)
-    started_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    ended_at = Column(DateTime(timezone=True), nullable=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    session_tag: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    source_adapter: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Aggregated metrics
-    total_requests = Column(Integer, default=0, nullable=False)
-    total_prompt_tokens = Column(Integer, default=0, nullable=False)
-    total_completion_tokens = Column(Integer, default=0, nullable=False)
-    total_estimated_cost_usd = Column(Numeric(10, 6), default=0, nullable=False)
-    cache_hits = Column(Integer, default=0, nullable=False)
-    protection_events = Column(Integer, default=0, nullable=False)
+    total_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=0, nullable=False)
+    cache_hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    protection_events: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     # Policy state
-    active_policy = Column(String(100), nullable=True)
-    budget_limit_usd = Column(Numeric(10, 6), nullable=True)
-    budget_warned = Column(Boolean, default=False, nullable=False)
-    budget_exceeded = Column(Boolean, default=False, nullable=False)
+    active_policy: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    budget_limit_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 6), nullable=True)
+    budget_warned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    budget_exceeded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
-    session_metadata = Column("metadata", JSON, default=dict, nullable=False)
+    session_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict, nullable=False)

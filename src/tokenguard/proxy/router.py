@@ -429,15 +429,15 @@ async def proxy_request(
                 await session.commit()
 
                 async def stream_generator(
-                    resp_stream=provider_response.stream,
-                    bound_adapter=adapter,
-                    rec_id=record_id,
-                    req_start=start_time,
-                    req_obj=request,
-                    prov_id=stream_provider_id,
-                    sel_model=stream_model,
-                    sess_tag=stream_session_tag,
-                    est_in=stream_est_in,
+                    resp_stream: AsyncIterator[bytes] = provider_response.stream,
+                    bound_adapter: Any = adapter,
+                    rec_id: str = record_id,
+                    req_start: float = start_time,
+                    req_obj: Request = request,
+                    prov_id: str = stream_provider_id,
+                    sel_model: str | None = stream_model,
+                    sess_tag: str | None = stream_session_tag,
+                    est_in: int = stream_est_in,
                 ) -> AsyncIterator[bytes]:
                     acc = _SSEUsageAccumulator()
                     stream_failed = False
@@ -574,7 +574,7 @@ async def proxy_request(
                     "provider_reported_cost": observed_cost is not None,
                 }
                 if cacheable and provider_response.status_code == _HTTP_OK and provider_response.body is not None:
-                    key_hash = await cache_engine.store(
+                    stored_key_hash = await cache_engine.store(
                         session=session,
                         scope=auth_scope,
                         method=request.method,
@@ -589,7 +589,8 @@ async def proxy_request(
                         response_headers=provider_response.headers,
                         optimization_applied=opt_applied,
                     )
-                    request_record.cache_key_hash = key_hash
+                    if stored_key_hash is not None:
+                        request_record.cache_key_hash = stored_key_hash
             else:
                 request_record.status = RequestStatus.FAILED
                 request_record.error_code = f"HTTP_{provider_response.status_code}"

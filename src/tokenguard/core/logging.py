@@ -8,14 +8,14 @@ import sys
 from typing import Any
 
 import structlog
-from structlog.types import EventDict, WrappedLogger
+from structlog.types import EventDict, Processor, WrappedLogger
 
 from tokenguard.config.settings import get_settings
-from tokenguard.core.security import redact_secret_text
+from tokenguard.core.security import redact_secret_text, sanitize_log_text
 
 
 def redact_secrets(logger: WrappedLogger, method_name: str, event_dict: EventDict) -> EventDict:
-    """Redact sensitive fields from log events."""
+    """Redact sensitive fields from log events and guard against log injection."""
     settings = get_settings()
     sensitive = set(settings.security.redact_sensitive_fields)
 
@@ -32,7 +32,8 @@ def redact_secrets(logger: WrappedLogger, method_name: str, event_dict: EventDic
         if isinstance(obj, list):
             return [_redact(item, f"{path}[]") for item in obj]
         if isinstance(obj, str):
-            return redact_secret_text(obj)
+            redacted = redact_secret_text(obj)
+            return sanitize_log_text(redacted, max_len=settings.security.max_request_body_log_chars) or ""
         return obj
 
     # Redact common fields
@@ -40,10 +41,16 @@ def redact_secrets(logger: WrappedLogger, method_name: str, event_dict: EventDic
         if any(s in key.lower() for s in sensitive):
             event_dict[key] = "***REDACTED***"
         elif isinstance(event_dict[key], str):
-            event_dict[key] = redact_secret_text(event_dict[key])
+            event_dict[key] = (
+                sanitize_log_text(
+                    redact_secret_text(event_dict[key]),
+                    max_len=settings.security.max_request_body_log_chars,
+                )
+                or ""
+            )
 
     # Redact nested structures
-    for key in ("request_headers", "request_body", "response_headers", "metadata"):
+    for key in ("request_headers", "request_body", "response_headers", "metadata", "query_params"):
         if key in event_dict:
             event_dict[key] = _redact(event_dict[key], key)
 
@@ -86,7 +93,7 @@ def setup_logging() -> None:
     )
 
     # Structlog processors
-    processors = [
+    processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
