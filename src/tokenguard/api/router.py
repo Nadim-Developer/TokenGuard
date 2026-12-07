@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -21,6 +22,7 @@ from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.cache.engine import cache_engine
+from tokenguard.cache.semantic import semantic_cache
 from tokenguard.config.settings import _is_loopback_host, get_settings
 from tokenguard.core.logging import get_logger
 from tokenguard.core.security import (
@@ -446,6 +448,76 @@ async def delete_provider(
     await session.commit()
 
 
+_MAX_MODEL_NAME_LEN = 200
+_DEFAULT_CONTEXT_LIMIT = 4096
+
+
+async def _sync_discovered_models(
+    session: AsyncSession,
+    provider: Provider,
+    discovered: list[dict[str, Any]],
+) -> int:
+    """Upsert discovered upstream models without overwriting or deleting manually configured models."""
+    existing_res = await session.execute(select(Model).where(Model.provider_id == provider.id))
+    existing_by_name = {m.model_name: m for m in existing_res.scalars().all()}
+    synced = 0
+    for raw in discovered:
+        if not isinstance(raw, dict):
+            continue
+        model_name = str(raw.get("id") or raw.get("model") or raw.get("name") or "").strip()
+        if not model_name or len(model_name) > _MAX_MODEL_NAME_LEN:
+            continue
+
+        ctx_limit = raw.get("context_length") or raw.get("context_limit") or 8192
+        try:
+            ctx_val = max(512, int(ctx_limit))
+        except (TypeError, ValueError):
+            ctx_val = 8192
+
+        pricing_norm: dict[str, Any] = {}
+        raw_pricing = raw.get("pricing")
+        if isinstance(raw_pricing, dict):
+            if "input_per_million" in raw_pricing:
+                pricing_norm["input_per_million"] = raw_pricing["input_per_million"]
+            elif raw_pricing.get("prompt") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    pricing_norm["input_per_million"] = round(float(raw_pricing["prompt"]) * 1_000_000, 4)
+            if "output_per_million" in raw_pricing:
+                pricing_norm["output_per_million"] = raw_pricing["output_per_million"]
+            elif raw_pricing.get("completion") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    pricing_norm["output_per_million"] = round(float(raw_pricing["completion"]) * 1_000_000, 4)
+
+        raw_caps = raw.get("capabilities")
+        caps: dict[str, Any] = raw_caps if isinstance(raw_caps, dict) else {}
+        if model_name in existing_by_name:
+            m = existing_by_name[model_name]
+            if not m.pricing and pricing_norm:
+                m.pricing = pricing_norm
+            if m.context_limit == _DEFAULT_CONTEXT_LIMIT and ctx_val != _DEFAULT_CONTEXT_LIMIT:
+                m.context_limit = ctx_val
+            continue
+
+        new_model = Model(
+            id=str(uuid.uuid4()),
+            provider_id=provider.id,
+            model_name=model_name,
+            display_name=str(raw.get("name") or model_name)[:_MAX_MODEL_NAME_LEN],
+            capabilities=caps,
+            context_limit=ctx_val,
+            supports_streaming=bool(caps.get("streaming", True)),
+            supports_tools=bool(caps.get("tools", False)),
+            supports_vision=bool(caps.get("vision", False)),
+            supports_json_mode=bool(caps.get("json_mode", False)),
+            pricing=pricing_norm,
+            enabled=True,
+        )
+        session.add(new_model)
+        existing_by_name[model_name] = new_model
+        synced += 1
+    return synced
+
+
 @admin_router.post("/providers/{provider_id}/test")
 async def test_provider(
     provider_id: str,
@@ -465,17 +537,49 @@ async def test_provider(
     provider.status = ProviderStatus.TESTING
     await session.commit()
 
+    discovered_count = 0
     try:
         healthy, error = await adapter.health_check()
         if healthy:
             provider.status = ProviderStatus.ACTIVE
             provider.last_error = None
+            raw_models = await adapter.fetch_models()
+            discovered_count = await _sync_discovered_models(session, provider, raw_models)
         else:
             provider.status = ProviderStatus.ERROR
             provider.last_error = redact_secret_text(error or "Health check failed")
         provider.last_tested_at = datetime.now(UTC)
         await session.commit()
-        return {"healthy": healthy, "error": provider.last_error}
+        return {
+            "healthy": healthy,
+            "error": provider.last_error,
+            "discovered_models": discovered_count,
+        }
+    finally:
+        await adapter.close()
+
+
+@admin_router.post("/providers/{provider_id}/discover-models")
+async def discover_provider_models(
+    provider_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Explicitly trigger upstream /models discovery and non-destructive catalog upsert."""
+    provider = await session.get(Provider, provider_id)
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    try:
+        adapter = adapter_registry.create_adapter(provider)
+    except SecretVaultError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not adapter:
+        raise HTTPException(status_code=400, detail=f"No adapter for provider type: {provider.type}")
+
+    try:
+        raw_models = await adapter.fetch_models()
+        discovered_count = await _sync_discovered_models(session, provider, raw_models)
+        await session.commit()
+        return {"provider_id": provider.id, "discovered_models": discovered_count, "fetched_total": len(raw_models)}
     finally:
         await adapter.close()
 
@@ -1011,7 +1115,9 @@ async def set_session_budget(
 # --- Cache endpoints ---
 @admin_router.get("/cache/stats")
 async def get_cache_stats(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    return await cache_engine.get_stats(session)
+    stats = await cache_engine.get_stats(session)
+    stats["semantic"] = semantic_cache.stats()
+    return stats
 
 
 @admin_router.get("/cache/entries")
@@ -1046,8 +1152,9 @@ async def list_cache_entries(
 @admin_router.post("/cache/clear")
 async def clear_cache(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     removed = await cache_engine.clear_all(session)
+    sem_removed = semantic_cache.clear()
     await session.commit()
-    return {"cleared": removed}
+    return {"cleared": removed, "semantic_cleared": sem_removed}
 
 
 @admin_router.post("/cache/invalidate")
@@ -1266,6 +1373,7 @@ async def delete_all_data(session: AsyncSession = Depends(get_db)) -> dict[str, 
     await session.execute(delete(AgentSession))
     await session.execute(delete(Setting))
     await cache_engine.clear_all(session)
+    semantic_cache.clear()
     get_vault().clear_all()
     protection_engine.reset_runtime_state()
     await session.commit()

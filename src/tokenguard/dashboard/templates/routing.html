@@ -137,8 +137,81 @@
         }
     }
 
-    function editPolicy(id) {
-        showToast('Edit not implemented yet', 'warning');
+    async function editPolicy(id) {
+        try {
+            const policies = await apiGet('/routing-policies');
+            const policy = policies.find(p => p.id === id);
+            if (!policy) {
+                showToast('Policy not found', 'error');
+                return;
+            }
+            const modal = showModal(`
+                <div class="p-6 max-w-2xl">
+                    <h3 class="text-lg font-semibold mb-4">Edit Routing Policy</h3>
+                    <form id="edit-policy-form" class="space-y-4">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Name</label>
+                            <input type="text" name="name" required class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Conditions (JSON)</label>
+                            <textarea name="conditions" rows="3" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white font-mono text-sm"></textarea>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Candidates (JSON)</label>
+                            <textarea name="candidates" rows="3" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white font-mono text-sm"></textarea>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Fallback Rules (JSON)</label>
+                            <textarea name="fallback_rules" rows="2" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white font-mono text-sm"></textarea>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Priority</label>
+                                <input type="number" name="priority" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white">
+                            </div>
+                            <label class="flex items-center gap-2 pt-6">
+                                <input type="checkbox" name="enabled" class="rounded">
+                                <span class="text-sm">Enabled</span>
+                            </label>
+                        </div>
+                        <div class="flex justify-end gap-3 pt-4">
+                            <button type="button" id="edit-policy-cancel" class="btn-secondary">Cancel</button>
+                            <button type="submit" class="btn-primary">Save Policy</button>
+                        </div>
+                    </form>
+                </div>
+            `);
+            const form = modal.querySelector('#edit-policy-form');
+            form.elements.name.value = policy.name || '';
+            form.elements.conditions.value = JSON.stringify(policy.conditions || {}, null, 2);
+            form.elements.candidates.value = JSON.stringify(policy.candidates || [], null, 2);
+            form.elements.fallback_rules.value = JSON.stringify(policy.fallback_rules || {}, null, 2);
+            form.elements.priority.value = String(policy.priority ?? 0);
+            form.elements.enabled.checked = Boolean(policy.enabled);
+            modal.querySelector('#edit-policy-cancel').addEventListener('click', () => closeModal(modal));
+
+            form.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                try {
+                    await apiPatch(`/routing-policies/${encodeURIComponent(id)}`, {
+                        name: form.elements.name.value.trim(),
+                        conditions: JSON.parse(form.elements.conditions.value || '{}'),
+                        candidates: JSON.parse(form.elements.candidates.value || '[]'),
+                        fallback_rules: JSON.parse(form.elements.fallback_rules.value || '{}'),
+                        priority: parseInt(form.elements.priority.value || '0', 10),
+                        enabled: form.elements.enabled.checked,
+                    });
+                    showToast('Policy updated', 'success');
+                    closeModal(modal);
+                    loadPolicies();
+                } catch (err) {
+                    showToast('Failed to update policy: ' + err.message, 'error');
+                }
+            });
+        } catch (error) {
+            showToast('Failed to load policy: ' + error.message, 'error');
+        }
     }
 
     async function deletePolicy(id) {

@@ -50,12 +50,15 @@
 
     function renderProviderFilter(providers) {
         const select = document.getElementById('provider-filter');
+        const current = select.value;
+        select.innerHTML = '<option value="">All Providers</option>';
         providers.forEach(p => {
             const opt = document.createElement('option');
             opt.value = p.id;
             opt.textContent = p.name;
             select.appendChild(opt);
         });
+        select.value = current;
         select.onchange = () => loadModels();
     }
 
@@ -82,7 +85,7 @@
                     </div>
                 </td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white font-mono">
-                    In: ${m.pricing?.input ? '$' + escapeHtml(m.pricing.input) : '-'} / Out: ${m.pricing?.output ? '$' + escapeHtml(m.pricing.output) : '-'}
+                    In: ${(m.pricing?.input_per_million ?? m.pricing?.input) != null ? '$' + escapeHtml(m.pricing?.input_per_million ?? m.pricing?.input) : '-'} / Out: ${(m.pricing?.output_per_million ?? m.pricing?.output) != null ? '$' + escapeHtml(m.pricing?.output_per_million ?? m.pricing?.output) : '-'}
                 </td>
                 <td class="px-4 py-3">
                     <label class="relative inline-flex items-center cursor-pointer">

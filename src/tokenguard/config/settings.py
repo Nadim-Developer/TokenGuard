@@ -137,6 +137,16 @@ class ProtectionSettings(BaseSettings):
     hitl_default_ttl_seconds: int = 3600
 
 
+class CacheSettings(BaseSettings):
+    """Exact and optional local-first semantic cache configuration."""
+
+    model_config = SettingsConfigDict(env_prefix="TG_CACHE_", extra="ignore")
+
+    semantic_enabled: bool = False
+    semantic_similarity_threshold: float = 0.92
+    semantic_max_entries_per_scope: int = 250
+
+
 class Settings(BaseSettings):
     """Main application settings."""
 
@@ -160,6 +170,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     provider: ProviderSettings = Field(default_factory=ProviderSettings)
     protection: ProtectionSettings = Field(default_factory=ProtectionSettings)
+    cache: CacheSettings = Field(default_factory=CacheSettings)
 
     @model_validator(mode="after")
     def enforce_localhost_binding(self) -> Settings:

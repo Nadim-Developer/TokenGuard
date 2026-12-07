@@ -285,6 +285,17 @@ class ProviderAdapter(ABC):
                 return True, None
             return False, f"HTTP {response.status_code}"
 
+    async def fetch_models(self) -> list[dict[str, Any]]:
+        """Discover models from provider /models endpoint, gracefully returning [] if unsupported."""
+        try:
+            client = await self.get_client()
+            response = await client.get(self.get_models_endpoint())
+            if response.status_code != _HTTP_OK:
+                return []
+            return self.parse_models_response(response)
+        except Exception:
+            return []
+
     @staticmethod
     def _is_retry_safe(
         http_request: httpx.Request,

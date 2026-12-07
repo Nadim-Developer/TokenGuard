@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.analytics.engine import analytics_engine
 from tokenguard.cache.engine import cache_engine
+from tokenguard.cache.semantic import semantic_cache
 from tokenguard.config.settings import get_settings
 from tokenguard.core.context import get_request_context
 from tokenguard.core.logging import get_logger
@@ -390,6 +391,43 @@ async def proxy_request(
                 headers={"X-TokenGuard-Cache": "HIT"},
                 media_type="application/json",
             )
+        if semantic_cache.is_eligible(request.method, opt_body, headers):
+            sem_payload, sim_score = semantic_cache.lookup(
+                scope=auth_scope,
+                method=request.method,
+                path=full_path,
+                model=requested_model,
+                body=opt_body,
+            )
+            if sem_payload is not None:
+                request_record.status = RequestStatus.CACHED
+                request_record.cache_status = CacheStatus.HIT
+                request_record.completed_at = datetime.now(UTC)
+                request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+                sem_tokens = sem_payload.get("token_count") or est_tokens
+                request_record.cached_tokens = sem_tokens
+                request_record.total_tokens = sem_tokens
+                await analytics_engine.record_usage(
+                    session=session,
+                    request_id=request_record.id,
+                    provider_id=None,
+                    model_name=requested_model,
+                    prompt_tokens=sem_tokens,
+                    completion_tokens=0,
+                    session_tag=ctx.session_tag,
+                    cache_hit=True,
+                    quality="semantic_cached",
+                )
+                await session.commit()
+                return Response(
+                    content=json.dumps(sem_payload["body"]),
+                    status_code=sem_payload.get("status_code", 200),
+                    headers={
+                        "X-TokenGuard-Cache": "SEMANTIC-HIT",
+                        "X-TokenGuard-Semantic-Similarity": str(sim_score),
+                    },
+                    media_type="application/json",
+                )
         request_record.cache_status = CacheStatus.MISS
     else:
         request_record.cache_status = (
@@ -647,6 +685,19 @@ async def proxy_request(
                     )
                     if stored_key_hash is not None:
                         request_record.cache_key_hash = stored_key_hash
+                    if semantic_cache.is_eligible(request.method, opt_body, headers):
+                        semantic_cache.store(
+                            scope=auth_scope,
+                            method=request.method,
+                            path=full_path,
+                            model=requested_model,
+                            body=opt_body,
+                            status_code=provider_response.status_code,
+                            response_body=provider_response.body,
+                            token_count=t_tokens,
+                            estimated_cost_usd=cost,
+                            response_headers=provider_response.headers,
+                        )
             else:
                 request_record.status = RequestStatus.FAILED
                 request_record.error_code = f"HTTP_{provider_response.status_code}"
