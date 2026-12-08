@@ -1,4 +1,4 @@
-# TokenGuard API Reference (`v0.2.0`)
+# TokenGuard API Reference (`v0.3.0`)
 
 All management endpoints under `/api/v1/*` require authentication unless noted otherwise.
 
@@ -27,7 +27,7 @@ TokenGuard distinguishes three roles:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Basic liveness JSON (`{"status":"healthy","service":"tokenguard","version":"0.2.0"}`). |
+| `GET` | `/health` | Basic liveness JSON (`{"status":"healthy","service":"tokenguard","version":"0.3.0"}`). |
 | `GET` | `/health/live` | Fast process liveness indicator. |
 | `GET` | `/health/ready` | Database readiness check running `SELECT 1`; returns `200` when ready or `503` if SQLite connectivity fails. |
 | `GET` | `/metrics` | Prometheus text exposition metrics (`tokenguard_requests_total`, `tokenguard_request_duration_seconds`, `tokenguard_tokens_total`, `tokenguard_cost_usd_total`, `tokenguard_cache_hits_total`, `tokenguard_provider_retries_total`, `tokenguard_protected_requests_total`, `tokenguard_provider_healthy`). |
@@ -102,3 +102,22 @@ TokenGuard distinguishes three roles:
 - `GET /api/v1/settings`, `GET /api/v1/settings/{key}`, `PUT /api/v1/settings/{key}` *(admin)*
 - `POST /api/v1/admin/export` *(admin)*, `POST /api/v1/admin/backup` *(admin)*, `POST /api/v1/admin/delete-all-data` *(admin)*
 - `GET /api/v1/plugins` — Lists loaded provider plugins (`load_plugins` manifest/entry-point validation).
+
+### Mock Provider, Onboarding & Workspaces
+- `GET /api/v1/mock/config`, `PUT /api/v1/mock/config` *(operator+)*, `POST /api/v1/mock/reset` *(operator+)* — Inspect or update deterministic `mock_engine` responses/rules for development and replay.
+- `POST /api/v1/onboarding/seed-mock` *(operator+)* — Idempotently seeds `local-mock` and default `tg-mock` models.
+- `GET /api/v1/workspaces` — Aggregates trace/token/cost metrics by `tenant_id` (isolated to caller's `tenant_id` for non-admin tokens).
+
+### Traces, Deterministic Replay & Evaluations
+- `GET /api/v1/traces` — Filter recorded traces (`limit`, `session_tag`, `agent_tag`, `model`, `status`). Default mode captures redacted metadata (`capture_prompts=false`).
+- `GET /api/v1/traces/{trace_id}` — Returns full trace + chronological spans (`ingress`, `protection`, `cache`, `routing`, `provider`, `tool`, `mcp`) + redacted payloads.
+- `POST /api/v1/traces/{trace_id}/replay` *(operator+)* — Deterministically replays trace via `mock_engine` and persists a linked replay trace.
+- `GET /api/v1/evals`, `GET /api/v1/evals/{run_id}`, `POST /api/v1/evals/run` *(operator+)* — List stored eval runs or run a manifest suite cleanly.
+
+### Tool Permissions, Audit Trail, MCP & Project Bundles
+- `GET /api/v1/governance/tool-policy`, `PUT /api/v1/governance/tool-policy` *(admin)* — Manage tool `allowlist`, `denylist`, `require_approval`, and `prompt_injection_action` (`off`|`warn`|`block`).
+- `GET /api/v1/audit-events` — Query immutable redacted governance & MCP audit events (`event_type`, `tenant_id`, `limit`).
+- `GET /api/v1/mcp/servers`, `POST /api/v1/mcp/servers` *(admin)*, `DELETE /api/v1/mcp/servers/{id}` *(admin)* — Manage stdio/HTTP MCP servers.
+- `POST /api/v1/mcp/servers/{id}/discover` *(operator+)* — Checks MCP protocol compatibility and discovers tools.
+- `POST /api/v1/mcp/servers/{id}/call` *(operator+)* — Executes governed MCP tool call (enforces tool policy, HITL approval, trace span, and audit log).
+- `GET /api/v1/projects/export` *(admin)*, `POST /api/v1/projects/import` *(admin)* — Export/import secret-free portable `tokenguard.project/v1` YAML/JSON bundles.

@@ -1,7 +1,7 @@
 [project]
 name = "tokenguard"
-version = "0.2.0"
-description = "AI Agent Optimization & Protection Platform - Local OpenAI-compatible proxy with routing, caching, RBAC, observability, and agent protection"
+version = "0.3.0"
+description = "Open-source local-first control plane for AI agents: gateway, traces, mock replay, governance, MCP, and evals"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -75,6 +75,12 @@ dashboard = [
 packaging = [
     "pyinstaller>=6.11.0",
     "nsist>=3.1.0",
+]
+postgres = [
+    "asyncpg>=0.30.0,<1.0",
+]
+redis = [
+    "redis>=5.2.0,<6.0",
 ]
 
 [build-system]

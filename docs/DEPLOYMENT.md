@@ -1,30 +1,28 @@
 # TokenGuard Deployment Guide
 
-## Supported Platforms & Runtimes
-- **Python**: `3.11`, `3.12`, `3.13`, `3.14` (tested continuously via GitHub Actions on Ubuntu and Windows).
-- **OS**: Linux, macOS, Windows 11 (verified cleanly in workspace `.venv` with Windows AppLocker policies active).
-- **Worker Topology**: Enforce `TG_PROXY_WORKERS=1` (`proxy.workers == 1`). Sliding-window rate limiters, per-provider circuit breakers, login lockouts, and async HITL pause waiters use process-local memory; horizontal scaling requires external shared state.
+## Supported Platforms & Backends
+- **Python**: `3.11`, `3.12`, `3.13`, `3.14` (GitHub Actions matrix across `ubuntu-latest`, `windows-latest`, and `macos-latest`).
+- **OS**: Linux, macOS, Windows 11 (verified in workspace `.venv` with Windows AppLocker policies).
+- **Default Single-Node Mode**: Uses SQLite (`sqlite+aiosqlite`, WAL mode, `busy_timeout=5000`, `foreign_keys=ON`) + in-memory coordination (`TG_PROXY_WORKERS=1`).
+- **Team / Multi-Worker Mode**: Install optional extras `pip install 'tokenguard[postgres,redis]'`, configure PostgreSQL (`TG_DB_URL=postgresql+asyncpg://...`) + Redis (`TG_REDIS_ENABLED=true`, `TG_REDIS_URL=redis://...`) before setting `TG_PROXY_WORKERS > 1`. Starting `workers > 1` with SQLite or without Redis is blocked fail-closed.
 
 ## Security Defaults & Local Providers
 - **Localhost Binding**: `TG_SECURITY_BIND_LOCALHOST_ONLY=true` binds Proxy (`8080`) and Dashboard (`8081`) strictly to loopback interfaces.
-- **SSRF Policy**:
-  - `TG_SECURITY_ALLOW_PRIVATE_NETWORK_PROVIDERS=false` blocks RFC1918 private LANs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local metadata (`169.254.169.254`), and `.internal`/`.local` hostnames by default.
-  - `TG_SECURITY_ALLOW_LOOPBACK_PROVIDERS=true` permits local loopback runtimes (Ollama/vLLM/LM Studio on `127.0.0.1` / `localhost` / `[::1]`) without opening private LANs.
-  - All outbound provider TCP connections go through `SafeHTTPTransport` + `SafeNetworkBackend` with redirects disabled (`follow_redirects=False`) and TLS SNI/hostname verification enforced.
+- **Privacy Defaults**: `TG_OBS_CAPTURE_PROMPTS=false` and `TG_OBS_TELEMETRY_EXPORT_ENABLED=false` keep prompt contents unstored and external telemetry off unless explicitly opted in.
+- **SSRF Policy**: `TG_SECURITY_ALLOW_PRIVATE_NETWORK_PROVIDERS=false`, `TG_SECURITY_ALLOW_LOOPBACK_PROVIDERS=true`, TCP connection-time `SafeHTTPTransport` IP verification, no HTTP `3xx` redirects, TLS SNI enforced.
 
-## Reverse Proxy & HTTPS Deployment
-When placing TokenGuard behind Nginx, Caddy, or Traefik with TLS termination:
-1. Set `TG_SECURITY_TRUSTED_PROXIES='["127.0.0.1"]'` (exact reverse proxy client IP).
-2. Keep `TG_SECURITY_COOKIE_SECURE_MODE="auto"` (or `"always"`), which marks `tg_admin_session` cookies `Secure` whenever `X-Forwarded-Proto: https` or `TG_ENVIRONMENT=production`.
-3. Forward `Host`, `X-Forwarded-Host`, and `X-Forwarded-Proto` accurately so strict `(scheme, hostname, port)` CSRF `Origin` validation matches your external URL.
+## Docker Compose, Kubernetes & Prometheus
+- **Local Docker Dev**: `docker compose -f deploy/docker/docker-compose.dev.yml up --build` (non-root user, `/health/ready` healthcheck, persistent volume).
+- **Helm Chart**: `deploy/helm/tokenguard/` (`Chart.yaml`, `values.yaml`, Liveness `/health/live`, Readiness `/health/ready`).
+- **Prometheus Alert Rules**: Scrape `GET /metrics` and import `deploy/monitoring/prometheus-alerts.yaml`.
 
-## Backup, Restore & Secret Rotation
+## Backup, Restore & Disaster Recovery
 ```bash
 # Consistent online SQLite backup with PRAGMA integrity_check
-python run.py backup-db
+python -m tokenguard backup-db
 
-# Restore and verify a backup snapshot (replaces active SQLite file atomically)
-python run.py restore-db ./data/backups/tokenguard-backup-YYYYMMDD-HHMMSS.db
+# Verify and restore SQLite backup snapshot
+python -m tokenguard restore-db ./data/backups/tokenguard-backup-YYYYMMDD-HHMMSS.db
 ```
-- **SecretVault Rotation**: Protect `data/.master.key` and `data/.secrets.enc` with OS user-only permissions (`0600`). Back up `.secrets.enc` before calling `SecretVault.rotate_master_key(new_key)`.
-- **Session Revocation**: Call `POST /api/v1/auth/rotate-sessions` after rotating `TG_SECURITY_ADMIN_TOKEN` to invalidate all active browser cookies immediately.
+- **SecretVault Rotation**: Protect `data/.master.key` and `data/.secrets.enc` with OS user-only permissions (`0600`). Back up `.secrets.enc` before rotating master keys via `SecretVault.rotate_master_key(new_key)`.
+- **Session Revocation**: Call `POST /api/v1/auth/rotate-sessions` after rotating `TG_SECURITY_ADMIN_TOKEN`.

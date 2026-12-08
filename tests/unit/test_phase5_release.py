@@ -42,5 +42,10 @@ def test_version_single_source_of_truth_and_package_data() -> None:
         "cache.html",
         "settings.html",
         "logs.html",
+        "traces.html",
+        "evals.html",
+        "policies.html",
+        "mcp.html",
+        "projects.html",
     ):
         assert (templates_dir / name).is_file(), f"Missing template {name}"

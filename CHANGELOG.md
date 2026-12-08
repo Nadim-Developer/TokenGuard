@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0] - 2026-12-08 (Local-First AI Agent Control Plane)
+
+### Added — First-Run, Mock Provider & Agent Workflow (Phases 0–2)
+- Added strategy & architecture documentation (`docs/strategy/*`, `docs/architecture/ARCHITECTURE.md`, `BACKLOG.md`) and `macos-latest` CI matrix coverage.
+- Implemented deterministic local `MockProviderAdapter` (`mock` provider type / `tg-mock`), `OllamaAdapter` (`ollama`), runtime `mock_engine` overrides (`/api/v1/mock/config`, `/mock/reset`), and standalone `tokenguard mock-server`.
+- Implemented one-command `tokenguard init [--docker]` and `tokenguard dev` onboarding CLI commands, zero-key quickstart UI banner, and `deploy/docker/Dockerfile` + `docker-compose.dev.yml`.
+- Added correlated `TraceRecord`, `TraceSpan`, and `EvalRun` models (`alembic/versions/20261208_000001_traces_evals.py`), privacy-by-default redacted capture (`TG_OBS_CAPTURE_PROMPTS=false`, `TG_OBS_TELEMETRY_EXPORT_ENABLED=false`), deterministic replay (`/api/v1/traces/{id}/replay`, `tokenguard trace`), YAML/JSON evaluation runner (`tokenguard eval`, `/api/v1/evals/*`), `/dashboard/traces` + `/dashboard/evals`, and `.github/actions/tokenguard-eval/action.yml`.
+
+### Added — Governance, MCP & Project Templates (Phases 3–4)
+- Added immutable `AuditEvent` store (`alembic/versions/20261208_000002_audit_tool_policies.py`, `/api/v1/audit-events`), tool allowlists/denylists, dangerous-tool HITL approvals across both pre-request & LLM response `tool_calls`, prompt-injection heuristics, and unified `/dashboard/policies`.
+- Added `MCPServer` registry (`alembic/versions/20261208_000003_mcp_servers.py`), SSRF/stdio-safe discovery + version check, governed audited MCP tool execution (`/api/v1/mcp/servers*`), `tokenguard add-mcp`, and `/dashboard/mcp`.
+- Added secret-free project bundle export/import (`tokenguard project export|import`, `/api/v1/projects/*`, `/dashboard/projects`) and offline runnable templates (`examples/quickstart`, `mock-provider`, `trace-replay`, `evaluation`, `mcp`, `langgraph`, `crewai-or-autogen`, `generic-openai-agent`).
+
+### Added — Ecosystem, Team & Production Readiness (Phases 5–6)
+- Added `CoordinationBackend` (`InMemoryCoordinationBackend` default, optional `RedisCoordinationBackend`), `RedisSettings`, optional `[postgres]`/`[redis]` extras in `pyproject.toml`, fail-closed multi-worker guard, `/api/v1/workspaces`, Helm chart (`deploy/helm/tokenguard`), Prometheus alert rules (`deploy/monitoring/prometheus-alerts.yaml`), sample plugin SDK (`examples/plugins/sample_provider_plugin`), VS Code prototype (`integrations/vscode-tokenguard`), RFC/community templates, unpublished `docs/launch/*`, `docs/BENCHMARKS.md`, and 10-step E2E Primary Journey test (`tests/integration/test_primary_journey.py`).
+
 ## [0.2.0] - 2026-12-07 (Security, Reliability, Packaging & Production Feature Upgrade)
 
 ### Security & Dependencies

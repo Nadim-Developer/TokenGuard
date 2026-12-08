@@ -185,6 +185,16 @@ class AlertSettings(BaseSettings):
     dedup_window_seconds: float = 60.0
 
 
+class RedisSettings(BaseSettings):
+    """Optional Redis coordination configuration for multi-worker deployments."""
+
+    model_config = SettingsConfigDict(env_prefix="TG_REDIS_", extra="ignore")
+
+    enabled: bool = False
+    url: str = "redis://127.0.0.1:6379/0"
+    key_prefix: str = "tokenguard:"
+
+
 class Settings(BaseSettings):
     """Main application settings."""
 
@@ -212,14 +222,14 @@ class Settings(BaseSettings):
     oidc: OIDCSettings = Field(default_factory=OIDCSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     alerts: AlertSettings = Field(default_factory=AlertSettings)
+    redis: RedisSettings = Field(default_factory=RedisSettings)
 
     @model_validator(mode="after")
     def enforce_localhost_binding(self) -> Settings:
-        """Prevent accidental exposure on non-loopback interfaces and disallow unsupported multi-worker mode."""
-        if self.proxy.workers != 1:
-            raise ValueError(
-                "proxy.workers > 1 is unsupported with process-local rate limiters, circuit breakers, and HITL state"
-            )
+        """Prevent accidental exposure on non-loopback interfaces and disallow unsafe multi-worker SQLite."""
+        has_shared_backends = self.redis.enabled and "sqlite" not in self.database.url
+        if self.proxy.workers != 1 and not has_shared_backends:
+            raise ValueError("proxy.workers > 1 requires both TG_REDIS_ENABLED=true and a non-SQLite database backend")
         if self.security.bind_localhost_only:
             for host_name, host_val in (("proxy.host", self.proxy.host), ("dashboard.host", self.dashboard.host)):
                 if not _is_loopback_host(host_val):

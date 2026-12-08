@@ -1356,7 +1356,38 @@ async def get_diagnostics() -> dict[str, Any]:
         "memory_bytes": memory_bytes,
         "bind_localhost_only": settings.security.bind_localhost_only,
         "admin_auth_required": settings.security.require_admin_auth,
+        "storage_backend": "sqlite" if "sqlite" in settings.database.url else "postgresql",
+        "coordination_backend": "redis" if settings.redis.enabled else "in_memory",
+        "capture_prompts_enabled": settings.observability.capture_prompts,
+        "telemetry_export_enabled": settings.observability.telemetry_export_enabled,
     }
+
+
+@admin_router.get("/workspaces")
+async def api_list_workspaces(
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Aggregate traced activity across workspaces/tenants, isolated for non-admin callers."""
+    principal = get_current_principal(request)
+    query = select(
+        TraceRecord.tenant_id,
+        func.count(TraceRecord.id),
+        func.coalesce(func.sum(TraceRecord.total_tokens), 0),
+        func.coalesce(func.sum(TraceRecord.estimated_cost_usd), 0),
+    ).group_by(TraceRecord.tenant_id)
+    if principal.role != "admin":
+        query = query.where(TraceRecord.tenant_id == principal.tenant_id)
+    rows = (await session.execute(query)).all()
+    return [
+        {
+            "tenant_id": str(r[0]),
+            "trace_count": int(r[1]),
+            "total_tokens": int(r[2] or 0),
+            "estimated_cost_usd": float(r[3] or 0.0),
+        }
+        for r in rows
+    ]
 
 
 @admin_router.get("/health/providers")
