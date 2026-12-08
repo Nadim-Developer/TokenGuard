@@ -1,0 +1,16 @@
+name: Feature or Plugin Request
+description: Propose a new control-plane capability, provider plugin, MCP integration, or template
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true

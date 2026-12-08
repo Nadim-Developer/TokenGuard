@@ -1,0 +1,6 @@
+apiVersion: v2
+name: tokenguard
+description: Open-source local-first control plane for AI agents
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

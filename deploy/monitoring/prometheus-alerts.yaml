@@ -1,0 +1,24 @@
+groups:
+  - name: tokenguard.rules
+    rules:
+      - alert: TokenGuardHighServerErrorRate
+        expr: sum(rate(tokenguard_requests_total{status=~"5.."}[5m])) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TokenGuard elevated 5xx error rate"
+      - alert: TokenGuardProviderUnhealthy
+        expr: tokenguard_provider_healthy == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TokenGuard upstream provider unhealthy ({{ $labels.provider }})"
+      - alert: TokenGuardHighRetryRate
+        expr: sum(rate(tokenguard_provider_retries_total[5m])) > 0.2
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TokenGuard elevated provider retry activity"

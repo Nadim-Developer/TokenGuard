@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug or security/reliability regression in TokenGuard
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug (do NOT paste real API keys, tokens, or private prompts).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run `python -m tokenguard init`
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "OS, Python version, TokenGuard version (`python -m tokenguard --version`)"

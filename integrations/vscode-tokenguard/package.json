@@ -1,0 +1,15 @@
+{
+  "name": "tokenguard-vscode",
+  "displayName": "TokenGuard Control Plane",
+  "description": "Inspect local TokenGuard gateway health, models, and traces directly in VS Code.",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.85.0" },
+  "activationEvents": ["onCommand:tokenguard.checkStatus", "onCommand:tokenguard.openDashboard"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "tokenguard.checkStatus", "title": "TokenGuard: Check Gateway Health" },
+      { "command": "tokenguard.openDashboard", "title": "TokenGuard: Open Local Dashboard" }
+    ]
+  }
+}
