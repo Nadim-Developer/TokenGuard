@@ -22,6 +22,7 @@ from tokenguard.cache.engine import cache_engine
 from tokenguard.cache.semantic import semantic_cache
 from tokenguard.config.settings import get_settings
 from tokenguard.core.alerts import alert_manager
+from tokenguard.core.audit import record_audit_event
 from tokenguard.core.context import get_request_context
 from tokenguard.core.logging import get_logger
 from tokenguard.core.observability import metrics_registry, start_trace_span
@@ -365,6 +366,17 @@ async def proxy_request(
         request_record.error_message = str(quota_eval["reason"] or "Budget quota exceeded")
         request_record.completed_at = datetime.now(UTC)
         request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+        await record_audit_event(
+            session,
+            event_type="budget_quota",
+            resource_type="proxy_request",
+            resource_id=request_record.id,
+            action="block",
+            outcome="denied",
+            actor_subject=ctx.agent_tag or "agent",
+            tenant_id=tenant_id,
+            details={"reason": request_record.error_message},
+        )
         await record_trace(
             session=session,
             correlation_id=ctx.correlation_id,
@@ -911,6 +923,101 @@ async def proxy_request(
             request_record.cached_tokens = provider_response.cached_tokens
 
             if provider_response.status_code < _HTTP_BAD_REQUEST:
+                resp_tool_dec = await protection_engine.evaluate_response_tools(
+                    session,
+                    provider_response.body,
+                    request_id=request_record.id,
+                    session_tag=ctx.session_tag,
+                    agent_tag=ctx.agent_tag,
+                )
+                if resp_tool_dec.triggered and not resp_tool_dec.allowed:
+                    request_record.protection_triggered = True
+                    request_record.protection_action = resp_tool_dec.action
+                    is_pause_tool = bool(
+                        resp_tool_dec.action and resp_tool_dec.action.value in ("pause", "require_approval")
+                    )
+                    wait_hdr = headers_lower.get("x-tokenguard-hitl-wait", "").strip().lower()
+                    timeout_hdr = headers_lower.get("x-tokenguard-hitl-timeout", "").strip()
+                    default_wait = get_settings().protection.hitl_wait_timeout_seconds
+                    wait_seconds = 0.0
+                    if wait_hdr in ("1", "true", "yes"):
+                        try:
+                            wait_seconds = float(timeout_hdr) if timeout_hdr else float(default_wait or 30)
+                        except ValueError:
+                            wait_seconds = float(default_wait or 30)
+                    elif default_wait > 0 and wait_hdr not in ("0", "false", "no"):
+                        wait_seconds = float(default_wait)
+
+                    if is_pause_tool and wait_seconds > 0 and resp_tool_dec.event_id:
+                        request_record.status = RequestStatus.PAUSED
+                        hitl_manager.register_waiter(resp_tool_dec.event_id)
+                        await session.commit()
+                        outcome = await hitl_manager.wait_for_decision(resp_tool_dec.event_id, wait_seconds)
+                        if outcome != "approved":
+                            request_record.status = (
+                                RequestStatus.TIMEOUT if outcome == "timeout" else RequestStatus.BLOCKED
+                            )
+                            request_record.error_code = (
+                                "HITL_TOOL_TIMEOUT" if outcome == "timeout" else "HITL_TOOL_REJECTED"
+                            )
+                            await record_audit_event(
+                                session,
+                                event_type="tool_policy",
+                                resource_type="tool_call",
+                                resource_id=resp_tool_dec.event_id,
+                                action="execute",
+                                outcome=outcome,
+                                actor_subject=ctx.agent_tag or "agent",
+                                tenant_id=tenant_id,
+                                details={"reason": resp_tool_dec.reason},
+                            )
+                            await session.commit()
+                            return Response(
+                                content=json.dumps(
+                                    {
+                                        "error": {
+                                            "message": f"Dangerous tool gate {outcome}: {resp_tool_dec.reason}",
+                                            "type": "protection_error",
+                                            "code": resp_tool_dec.signal_type,
+                                            "event_id": resp_tool_dec.event_id,
+                                        }
+                                    }
+                                ),
+                                status_code=408 if outcome == "timeout" else 403,
+                                media_type="application/json",
+                            )
+                    else:
+                        request_record.status = RequestStatus.PAUSED if is_pause_tool else RequestStatus.BLOCKED
+                        request_record.error_code = "TOOL_GOVERNANCE_BLOCKED"
+                        request_record.error_message = resp_tool_dec.reason
+                        await record_audit_event(
+                            session,
+                            event_type="tool_policy",
+                            resource_type="tool_call",
+                            resource_id=resp_tool_dec.event_id,
+                            action="execute",
+                            outcome="paused" if is_pause_tool else "denied",
+                            actor_subject=ctx.agent_tag or "agent",
+                            tenant_id=tenant_id,
+                            details={"reason": resp_tool_dec.reason},
+                        )
+                        await session.commit()
+                        return Response(
+                            content=json.dumps(
+                                {
+                                    "error": {
+                                        "message": resp_tool_dec.reason,
+                                        "type": "protection_error",
+                                        "code": resp_tool_dec.signal_type,
+                                        "action": (resp_tool_dec.action.value if resp_tool_dec.action else "block"),
+                                        "event_id": resp_tool_dec.event_id,
+                                    }
+                                }
+                            ),
+                            status_code=403,
+                            media_type="application/json",
+                        )
+
                 request_record.status = RequestStatus.COMPLETED
                 observed_cost = None
                 if isinstance(provider_response.body, dict) and isinstance(provider_response.body.get("usage"), dict):

@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% set title = "Policies, Budgets & Audits" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6 space-y-4">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Tool & Prompt-Injection Permissions</h2>
+            <form id="tool-policy-form" class="space-y-3">
+                <div>
+                    <label class="block text-xs font-medium text-gray-500 uppercase mb-1">Allowlist (comma-separated, optional)</label>
+                    <input type="text" id="tp-allowlist" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm" placeholder="search_docs, list_files">
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-500 uppercase mb-1">Denylist (always blocked)</label>
+                    <input type="text" id="tp-denylist" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm" placeholder="drop_table, exfiltrate">
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-500 uppercase mb-1">Require Human Approval (HITL)</label>
+                    <input type="text" id="tp-approval" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm" placeholder="delete_file, run_shell">
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-500 uppercase mb-1">Prompt Injection Guard</label>
+                    <select id="tp-injection" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                        <option value="warn">warn</option>
+                        <option value="block">block</option>
+                        <option value="off">off</option>
+                    </select>
+                </div>
+                <button type="submit" class="btn-primary text-sm">Save Tool Policy</button>
+            </form>
+        </div>
+
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6 space-y-4">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Scoped Budget Quotas</h2>
+            <form id="quota-form" class="grid grid-cols-2 gap-3">
+                <select id="q-scope-type" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                    <option value="session">session</option>
+                    <option value="agent">agent</option>
+                    <option value="provider">provider</option>
+                    <option value="tenant">tenant</option>
+                </select>
+                <input type="text" id="q-scope-id" required placeholder="scope ID" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                <input type="number" step="0.01" id="q-soft" placeholder="Soft limit USD" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                <input type="number" step="0.01" id="q-hard" placeholder="Hard limit USD" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                <div class="col-span-2">
+                    <button type="submit" class="btn-primary text-sm">Save Quota</button>
+                </div>
+            </form>
+            <div id="quotas-list" class="text-xs text-gray-600 dark:text-gray-300 space-y-1">Loading quotas...</div>
+        </div>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-x-auto">
+        <div class="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Governance Audit Trail</h2>
+            <button id="btn-refresh-audits" type="button" class="btn-secondary text-sm">Refresh</button>
+        </div>
+        <table class="w-full">
+            <thead class="bg-gray-50 dark:bg-gray-700">
+                <tr>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Time</th>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Type</th>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Actor</th>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Resource / Action</th>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Outcome</th>
+                </tr>
+            </thead>
+            <tbody id="audit-tbody" class="divide-y divide-gray-200 dark:divide-gray-700"></tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const splitCsv = (v) => v.split(',').map(s => s.trim()).filter(Boolean);
+
+async function loadGovernance() {
+    const [tp, quotas, audits] = await Promise.all([
+        apiGet('/governance/tool-policy'),
+        apiGet('/budgets/quotas'),
+        apiGet('/audit-events?limit=50'),
+    ]);
+    document.getElementById('tp-allowlist').value = (tp.allowlist || []).join(', ');
+    document.getElementById('tp-denylist').value = (tp.denylist || []).join(', ');
+    document.getElementById('tp-approval').value = (tp.require_approval || []).join(', ');
+    document.getElementById('tp-injection').value = tp.prompt_injection_action || 'warn';
+
+    const qEl = document.getElementById('quotas-list');
+    qEl.innerHTML = quotas.length
+        ? quotas.map(q => `<div class="p-2 rounded bg-gray-50 dark:bg-gray-700">${escapeHtml(q.scope_type)}:${escapeHtml(q.scope_id)} — soft=${escapeHtml(q.soft_limit_usd ?? '-')}, hard=${escapeHtml(q.hard_limit_usd ?? '-')}</div>`).join('')
+        : '<div class="text-gray-500">No quotas configured.</div>';
+
+    const tbody = document.getElementById('audit-tbody');
+    tbody.innerHTML = audits.length
+        ? audits.map(a => `
+            <tr>
+                <td class="px-4 py-2 text-xs">${escapeHtml(timeAgo(a.created_at))}</td>
+                <td class="px-4 py-2 text-xs font-mono">${escapeHtml(a.event_type)}</td>
+                <td class="px-4 py-2 text-xs">${escapeHtml(a.actor_subject)} (${escapeHtml(a.actor_role)})</td>
+                <td class="px-4 py-2 text-xs">${escapeHtml(a.resource_type)}:${escapeHtml(a.action)}</td>
+                <td class="px-4 py-2 text-xs"><span class="px-2 py-0.5 rounded bg-gray-100 text-gray-800">${escapeHtml(a.outcome)}</span></td>
+            </tr>
+        `).join('')
+        : '<tr><td colspan="5" class="px-4 py-6 text-center text-gray-500">No audit events recorded.</td></tr>';
+}
+
+document.getElementById('tool-policy-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+        await apiPut('/governance/tool-policy', {
+            allowlist: splitCsv(document.getElementById('tp-allowlist').value),
+            denylist: splitCsv(document.getElementById('tp-denylist').value),
+            require_approval: splitCsv(document.getElementById('tp-approval').value),
+            prompt_injection_action: document.getElementById('tp-injection').value,
+        });
+        showToast('Tool permission policy saved', 'success');
+        loadGovernance();
+    } catch (err) {
+        showToast('Failed to save tool policy: ' + err.message, 'error');
+    }
+});
+
+document.getElementById('quota-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const soft = document.getElementById('q-soft').value;
+    const hard = document.getElementById('q-hard').value;
+    try {
+        await apiPut('/budgets/quotas', {
+            scope_type: document.getElementById('q-scope-type').value,
+            scope_id: document.getElementById('q-scope-id').value.trim(),
+            soft_limit_usd: soft ? parseFloat(soft) : null,
+            hard_limit_usd: hard ? parseFloat(hard) : null,
+        });
+        showToast('Budget quota saved', 'success');
+        loadGovernance();
+    } catch (err) {
+        showToast('Failed to save quota: ' + err.message, 'error');
+    }
+});
+
+document.getElementById('btn-refresh-audits')?.addEventListener('click', loadGovernance);
+loadGovernance();
+</script>
+{% endblock %}

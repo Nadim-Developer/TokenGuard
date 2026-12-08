@@ -184,3 +184,17 @@ async def dashboard_evals(request: Request) -> HTMLResponse:
             "app_version": settings.app_version,
         },
     )
+
+
+@router.get("/policies", response_class=HTMLResponse)
+async def dashboard_policies(request: Request) -> HTMLResponse:
+    """Unified governance, budgets, tool permissions, and audit events page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "policies.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )

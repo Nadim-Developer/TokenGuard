@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections import defaultdict, deque
@@ -19,7 +20,14 @@ from tokenguard.storage.models import AgentSession, ProtectionAction, Protection
 
 DEFAULT_RULES_KEY = "protection_rules"
 EMERGENCY_STOP_KEY = "protection_emergency_stop"
+TOOL_POLICY_KEY = "tool_permission_policy"
 _WINDOW_SECONDS = 60.0
+
+_PROMPT_INJECTION_PATTERNS = (
+    re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.IGNORECASE),
+    re.compile(r"(?:reveal|dump|exfiltrate)\s+(?:your\s+)?(?:system\s+prompt|api[_\s-]?key|secrets?)", re.IGNORECASE),
+    re.compile(r"bypass\s+(?:all\s+)?(?:security|safety|guardrails|approval)", re.IGNORECASE),
+)
 
 
 @dataclass
@@ -104,6 +112,235 @@ class ProtectionEngine:
             )
         await session.flush()
 
+    async def get_tool_policy(self, session: AsyncSession) -> dict[str, Any]:
+        setting = await session.get(Setting, TOOL_POLICY_KEY)
+        default_policy: dict[str, Any] = {
+            "allowlist": [],
+            "denylist": [],
+            "require_approval": [],
+            "prompt_injection_action": "warn",
+        }
+        if not setting:
+            return default_policy
+        try:
+            data = json.loads(setting.value)
+            if isinstance(data, dict):
+                return {
+                    "allowlist": list(data.get("allowlist") or []),
+                    "denylist": list(data.get("denylist") or []),
+                    "require_approval": list(data.get("require_approval") or []),
+                    "prompt_injection_action": str(data.get("prompt_injection_action") or "warn"),
+                }
+        except json.JSONDecodeError:
+            pass
+        return default_policy
+
+    async def save_tool_policy(self, session: AsyncSession, policy: dict[str, Any]) -> dict[str, Any]:
+        normalized = {
+            "allowlist": sorted({str(t).strip() for t in (policy.get("allowlist") or []) if str(t).strip()}),
+            "denylist": sorted({str(t).strip() for t in (policy.get("denylist") or []) if str(t).strip()}),
+            "require_approval": sorted(
+                {str(t).strip() for t in (policy.get("require_approval") or []) if str(t).strip()}
+            ),
+            "prompt_injection_action": str(policy.get("prompt_injection_action") or "warn"),
+        }
+        payload = json.dumps(normalized)
+        setting = await session.get(Setting, TOOL_POLICY_KEY)
+        if setting:
+            setting.value = payload
+            setting.value_type = "json"
+        else:
+            session.add(
+                Setting(
+                    key=TOOL_POLICY_KEY,
+                    value=payload,
+                    value_type="json",
+                    description="Tool and MCP permission policy + prompt injection heuristic mode",
+                    is_secret=False,
+                )
+            )
+        await session.flush()
+        return normalized
+
+    async def evaluate_tool_names(
+        self,
+        session: AsyncSession,
+        tool_names: list[str],
+        *,
+        declared_only: bool = False,
+        request_id: str | None = None,
+        session_tag: str | None = None,
+        agent_tag: str | None = None,
+    ) -> ProtectionDecision:
+        """Evaluate tool names against allowlist, denylist, and dangerous-tool HITL rules."""
+        if not tool_names:
+            return ProtectionDecision()
+        policy = await self.get_tool_policy(session)
+        allowlist = set(policy.get("allowlist") or [])
+        denylist = set(policy.get("denylist") or [])
+        req_approval = set(policy.get("require_approval") or [])
+
+        for tname in tool_names:
+            if tname in denylist:
+                reason = f"Tool '{tname}' is explicitly denied by governance policy"
+                ev = await self._record_event(
+                    session=session,
+                    request_id=request_id,
+                    session_tag=session_tag,
+                    agent_tag=agent_tag,
+                    signal_type="tool_denylist",
+                    threshold_value=1.0,
+                    actual_value=1.0,
+                    action=ProtectionAction.BLOCK,
+                    reason=reason,
+                    details={"tool_name": tname},
+                )
+                return ProtectionDecision(
+                    triggered=True,
+                    allowed=False,
+                    action=ProtectionAction.BLOCK,
+                    signal_type="tool_denylist",
+                    threshold_value=1.0,
+                    actual_value=1.0,
+                    reason=reason,
+                    event_id=ev.id,
+                )
+            if allowlist and tname not in allowlist:
+                reason = f"Tool '{tname}' is not in the permitted tool allowlist"
+                ev = await self._record_event(
+                    session=session,
+                    request_id=request_id,
+                    session_tag=session_tag,
+                    agent_tag=agent_tag,
+                    signal_type="tool_allowlist",
+                    threshold_value=1.0,
+                    actual_value=1.0,
+                    action=ProtectionAction.BLOCK,
+                    reason=reason,
+                    details={"tool_name": tname},
+                )
+                return ProtectionDecision(
+                    triggered=True,
+                    allowed=False,
+                    action=ProtectionAction.BLOCK,
+                    signal_type="tool_allowlist",
+                    threshold_value=1.0,
+                    actual_value=1.0,
+                    reason=reason,
+                    event_id=ev.id,
+                )
+            if not declared_only and tname in req_approval:
+                reason = f"Dangerous tool '{tname}' requires human approval before execution"
+                ev = await self._record_event(
+                    session=session,
+                    request_id=request_id,
+                    session_tag=session_tag,
+                    agent_tag=agent_tag,
+                    signal_type="dangerous_tool",
+                    threshold_value=1.0,
+                    actual_value=1.0,
+                    action=ProtectionAction.REQUIRE_APPROVAL,
+                    reason=reason,
+                    details={"tool_name": tname},
+                )
+                return ProtectionDecision(
+                    triggered=True,
+                    allowed=False,
+                    action=ProtectionAction.REQUIRE_APPROVAL,
+                    signal_type="dangerous_tool",
+                    threshold_value=1.0,
+                    actual_value=1.0,
+                    reason=reason,
+                    event_id=ev.id,
+                )
+        return ProtectionDecision()
+
+    async def evaluate_prompt_injection(
+        self,
+        session: AsyncSession,
+        body: dict[str, Any] | None,
+        *,
+        request_id: str | None = None,
+        session_tag: str | None = None,
+        agent_tag: str | None = None,
+    ) -> ProtectionDecision:
+        if not body:
+            return ProtectionDecision()
+        policy = await self.get_tool_policy(session)
+        mode = str(policy.get("prompt_injection_action") or "warn").lower()
+        if mode == "off":
+            return ProtectionDecision()
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return ProtectionDecision()
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") not in ("user", "tool"):
+                continue
+            content = msg.get("content")
+            text = (
+                " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+                if isinstance(content, list)
+                else str(content or "")
+            )
+            for pat in _PROMPT_INJECTION_PATTERNS:
+                if pat.search(text):
+                    action = ProtectionAction.BLOCK if mode == "block" else ProtectionAction.WARN
+                    reason = "Potential prompt-injection pattern detected in agent message"
+                    ev = await self._record_event(
+                        session=session,
+                        request_id=request_id,
+                        session_tag=session_tag,
+                        agent_tag=agent_tag,
+                        signal_type="prompt_injection",
+                        threshold_value=1.0,
+                        actual_value=1.0,
+                        action=action,
+                        reason=reason,
+                        details={"pattern": pat.pattern},
+                    )
+                    return ProtectionDecision(
+                        triggered=True,
+                        allowed=action != ProtectionAction.BLOCK,
+                        action=action,
+                        signal_type="prompt_injection",
+                        threshold_value=1.0,
+                        actual_value=1.0,
+                        reason=reason,
+                        event_id=ev.id,
+                    )
+        return ProtectionDecision()
+
+    async def evaluate_response_tools(
+        self,
+        session: AsyncSession,
+        response_body: dict[str, Any] | None,
+        *,
+        request_id: str | None = None,
+        session_tag: str | None = None,
+        agent_tag: str | None = None,
+    ) -> ProtectionDecision:
+        """Inspect LLM-proposed tool_calls before returning response to caller."""
+        if not isinstance(response_body, dict):
+            return ProtectionDecision()
+        tool_names: list[str] = []
+        for ch in response_body.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            msg = ch.get("message") or {}
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn = str((tc.get("function") or {}).get("name", "")).strip()
+                    if fn:
+                        tool_names.append(fn)
+        return await self.evaluate_tool_names(
+            session,
+            tool_names,
+            declared_only=False,
+            request_id=request_id,
+            session_tag=session_tag,
+            agent_tag=agent_tag,
+        )
+
     async def record_retry(
         self,
         session: AsyncSession,
@@ -187,6 +424,29 @@ class ProtectionEngine:
                 reason="Emergency stop is active",
                 event_id=event.id,
             )
+
+        if isinstance(body, dict):
+            declared_tools = [
+                str((t.get("function") or {}).get("name", "")).strip()
+                for t in (body.get("tools") or [])
+                if isinstance(t, dict) and str((t.get("function") or {}).get("name", "")).strip()
+            ]
+            if declared_tools:
+                decl_dec = await self.evaluate_tool_names(
+                    session,
+                    declared_tools,
+                    declared_only=True,
+                    request_id=request_id,
+                    session_tag=session_tag,
+                    agent_tag=agent_tag,
+                )
+                if decl_dec.triggered and not decl_dec.allowed:
+                    return decl_dec
+            inj_dec = await self.evaluate_prompt_injection(
+                session, body, request_id=request_id, session_tag=session_tag, agent_tag=agent_tag
+            )
+            if inj_dec.triggered and not inj_dec.allowed:
+                return inj_dec
 
         now_mono = time.monotonic()
         req_sig = hashlib.sha256(

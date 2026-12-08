@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.cache.engine import cache_engine
 from tokenguard.config.settings import get_settings
+from tokenguard.core.audit import record_audit_event
 from tokenguard.protection.engine import protection_engine
 from tokenguard.storage.models import RoutingPolicy, Setting
 
@@ -50,12 +51,20 @@ class PolicyOptimizationConfig(BaseModel):
     pass_through_mode: bool | None = None
 
 
+class PolicyToolConfig(BaseModel):
+    allowlist: list[str] = Field(default_factory=list)
+    denylist: list[str] = Field(default_factory=list)
+    require_approval: list[str] = Field(default_factory=list)
+    prompt_injection_action: Literal["off", "warn", "block"] = "warn"
+
+
 class PolicyBundle(BaseModel):
     version: str = Field("1", min_length=1, max_length=32)
     routing_policies: list[PolicyRoutingRule] = Field(default_factory=list)
     protection_rules: list[PolicyProtectionRule] = Field(default_factory=list)
     cache: PolicyCacheConfig | None = None
     optimization: PolicyOptimizationConfig | None = None
+    tool_policy: PolicyToolConfig | None = None
 
 
 def parse_policy_document(raw_content: str, fmt: Literal["yaml", "json"] = "yaml") -> PolicyBundle:
@@ -96,6 +105,7 @@ async def get_effective_policy(session: AsyncSession) -> dict[str, Any]:
         "optimization": {
             "pass_through_mode": settings.proxy.pass_through_mode,
         },
+        "tool_policy": await protection_engine.get_tool_policy(session),
     }
 
 
@@ -172,7 +182,19 @@ async def apply_policy(session: AsyncSession, bundle: PolicyBundle, record_histo
     if bundle.optimization is not None and bundle.optimization.pass_through_mode is not None:
         settings.proxy.pass_through_mode = bundle.optimization.pass_through_mode
 
+    if bundle.tool_policy is not None:
+        await protection_engine.save_tool_policy(session, bundle.tool_policy.model_dump())
+
     await cache_engine.invalidate_all_active(session, reason="policy_bundle_applied")
+    await record_audit_event(
+        session,
+        event_type="policy_change",
+        resource_type="policy_bundle",
+        resource_id=version_id,
+        action="apply" if record_history else "rollback",
+        outcome="applied",
+        details={"routing_count": len(bundle.routing_policies), "protection_count": len(bundle.protection_rules)},
+    )
     await session.flush()
     return {"applied": True, "bundle_version_id": version_id}
 
@@ -201,6 +223,7 @@ async def rollback_policy(session: AsyncSession, version_id: str) -> dict[str, A
         ],
         cache=PolicyCacheConfig.model_validate(snap.get("cache", {})),
         optimization=PolicyOptimizationConfig.model_validate(snap.get("optimization", {})),
+        tool_policy=PolicyToolConfig.model_validate(snap.get("tool_policy", {})),
     )
     await apply_policy(session, bundle, record_history=False)
     await protection_engine.save_rules(session, snap.get("protection_rules", []))

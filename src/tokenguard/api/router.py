@@ -34,6 +34,7 @@ from tokenguard.config.policy import (
 )
 from tokenguard.config.settings import _is_loopback_host, get_settings
 from tokenguard.core.alerts import ScopeType, alert_manager
+from tokenguard.core.audit import list_audit_events, record_audit_event
 from tokenguard.core.logging import get_logger
 from tokenguard.core.oidc import OIDCError, oidc_client
 from tokenguard.core.onboarding import ensure_mock_provider_seeded
@@ -1165,6 +1166,16 @@ async def resolve_protection_event(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not resolved:
         raise HTTPException(status_code=404, detail="Protection event not found")
+    await record_audit_event(
+        session,
+        event_type="hitl_resolution",
+        resource_type="protection_event",
+        resource_id=event_id,
+        action=data.decision,
+        outcome="allowed" if data.decision == "approved" else "denied",
+        actor_subject=data.resolved_by or "operator",
+        details={"session_tag": resolved.get("session_tag")},
+    )
     await session.commit()
     return resolved
 
@@ -1172,6 +1183,13 @@ async def resolve_protection_event(
 @admin_router.post("/protection/emergency-stop", dependencies=_OP_DEP)
 async def trigger_emergency_stop(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     await protection_engine.set_emergency_stop(session, True)
+    await record_audit_event(
+        session,
+        event_type="policy_change",
+        resource_type="emergency_stop",
+        action="enable",
+        outcome="applied",
+    )
     await session.commit()
     return {"emergency_stop": True}
 
@@ -1179,6 +1197,13 @@ async def trigger_emergency_stop(session: AsyncSession = Depends(get_db)) -> dic
 @admin_router.post("/protection/emergency-resume", dependencies=_OP_DEP)
 async def resume_emergency_stop(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     await protection_engine.set_emergency_stop(session, False)
+    await record_audit_event(
+        session,
+        event_type="policy_change",
+        resource_type="emergency_stop",
+        action="disable",
+        outcome="applied",
+    )
     await session.commit()
     return {"emergency_stop": False}
 
@@ -1776,6 +1801,52 @@ async def api_run_eval(
     res = await run_eval_manifest(data.model_dump(), manifest_path="api", session=session)
     await session.commit()
     return res
+
+
+# --- Phase 3: Tool Permissions Policy & Audit Events ---
+class ToolPolicyUpdateRequest(BaseModel):
+    allowlist: list[str] = Field(default_factory=list)
+    denylist: list[str] = Field(default_factory=list)
+    require_approval: list[str] = Field(default_factory=list)
+    prompt_injection_action: Literal["off", "warn", "block"] = "warn"
+
+
+@admin_router.get("/governance/tool-policy")
+async def api_get_tool_policy(session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    return await protection_engine.get_tool_policy(session)
+
+
+@admin_router.put("/governance/tool-policy", dependencies=_ADMIN_DEP)
+async def api_update_tool_policy(
+    data: ToolPolicyUpdateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    saved = await protection_engine.save_tool_policy(session, data.model_dump())
+    principal = get_current_principal(request)
+    await record_audit_event(
+        session,
+        event_type="policy_change",
+        resource_type="tool_policy",
+        action="update",
+        outcome="applied",
+        actor_subject=principal.subject,
+        actor_role=principal.role,
+        tenant_id=principal.tenant_id,
+        details=saved,
+    )
+    await session.commit()
+    return saved
+
+
+@admin_router.get("/audit-events")
+async def api_list_audit_events(
+    event_type: str | None = Query(None),
+    tenant_id: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    return await list_audit_events(session, event_type=event_type, tenant_id=tenant_id, limit=limit)
 
 
 router.include_router(admin_router)
