@@ -198,3 +198,31 @@ async def dashboard_policies(request: Request) -> HTMLResponse:
             "app_version": settings.app_version,
         },
     )
+
+
+@router.get("/mcp", response_class=HTMLResponse)
+async def dashboard_mcp(request: Request) -> HTMLResponse:
+    """MCP servers, tool discovery, and governed tool execution page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "mcp.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )
+
+
+@router.get("/projects", response_class=HTMLResponse)
+async def dashboard_projects(request: Request) -> HTMLResponse:
+    """Agent project bundles import/export page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "projects.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )

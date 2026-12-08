@@ -437,5 +437,94 @@ def eval_cmd(manifest_path: str, base_url: str | None, output_format: str, no_sa
         raise SystemExit(1)
 
 
+@cli.command("add-mcp")
+@click.argument("name")
+@click.argument("transport", type=click.Choice(["http", "stdio"]))
+@click.argument("endpoint")
+@click.option("--discover", is_flag=True, help="Immediately discover MCP tools and verify protocol version")
+def add_mcp(name: str, transport: str, endpoint: str, discover: bool) -> None:
+    """Register an MCP server with fail-closed endpoint validation."""
+    import asyncio
+    import json
+
+    from tokenguard.mcp.manager import mcp_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _run() -> dict[str, object]:
+        await init_database()
+        async with get_session() as session:
+            srv = await mcp_manager.register_server(session, name=name, transport=transport, endpoint=endpoint)
+            if discover:
+                out = await mcp_manager.discover_server(session, srv.id)
+            else:
+                out = mcp_manager.serialize_server(srv)
+            await session.commit()
+            return out
+
+    try:
+        res = asyncio.run(_run())
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.group()
+def project() -> None:
+    """Import or export portable TokenGuard project bundles."""
+
+
+@project.command("export")
+@click.option("--name", default="tokenguard-project", help="Project name metadata")
+@click.option("--out", "out_path", default="tokenguard.project.yaml", help="Output YAML/JSON file path")
+def project_export(name: str, out_path: str) -> None:
+    """Export project configuration bundle without plaintext secrets."""
+    import asyncio
+    import json
+
+    import yaml
+
+    from tokenguard.core.projects import export_project_bundle
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _exp() -> dict[str, object]:
+        await init_database()
+        async with get_session() as session:
+            return await export_project_bundle(session, project_name=name)
+
+    bundle = asyncio.run(_exp())
+    dest = Path(out_path)
+    text = json.dumps(bundle, indent=2) if dest.suffix.lower() == ".json" else yaml.safe_dump(bundle, sort_keys=False)
+    dest.write_text(text, encoding="utf-8")
+    click.echo(f"Exported portable project bundle to {dest}")
+
+
+@project.command("import")
+@click.argument("manifest_path", type=click.Path(exists=True, dir_okay=False))
+def project_import(manifest_path: str) -> None:
+    """Import a portable project bundle without overwriting existing secrets."""
+    import asyncio
+    import json
+    from typing import Literal
+
+    from tokenguard.core.projects import import_project_bundle, parse_project_bundle
+    from tokenguard.storage.database import get_session, init_database
+
+    src_path = Path(manifest_path)
+    fmt: Literal["yaml", "json"] = "json" if src_path.suffix.lower() == ".json" else "yaml"
+    try:
+        bundle = parse_project_bundle(src_path.read_text(encoding="utf-8"), fmt=fmt)
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    async def _imp() -> dict[str, object]:
+        await init_database()
+        async with get_session() as session:
+            res = await import_project_bundle(session, bundle, actor_subject="cli")
+            await session.commit()
+            return res
+
+    click.echo(json.dumps(asyncio.run(_imp()), indent=2))
+
+
 if __name__ == "__main__":
     cli()

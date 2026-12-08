@@ -1,0 +1,42 @@
+schema: tokenguard.project/v1
+name: generic-openai-agent
+providers:
+  - name: local-mock
+    type: mock
+    base_url: mock://local
+    enabled: true
+    priority: 10
+    secret_required: false
+models:
+  - provider_name: local-mock
+    model_name: tg-mock
+    display_name: TokenGuard Mock
+    enabled: true
+    context_limit: 128000
+    supports_tools: true
+    supports_vision: true
+    supports_json_mode: true
+routing_policies:
+  - name: default-mock-route
+    description: Route local template requests deterministically to tg-mock
+    conditions:
+      model: tg-mock
+    candidates:
+      - provider: local-mock
+        model: tg-mock
+    enabled: true
+    priority: 10
+tool_policy:
+  allowlist: []
+  denylist:
+    - drop_database
+  require_approval:
+    - delete_artifact
+    - delete_file
+  prompt_injection_action: warn
+budget_quotas:
+  - scope_type: session
+    scope_id: template-generic
+    soft_limit_usd: 1.0
+    hard_limit_usd: 5.0
+mcp_servers: []

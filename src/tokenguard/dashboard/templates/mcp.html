@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% set title = "MCP & Tools" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6 space-y-4">
+        <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Register MCP Server</h2>
+        <form id="mcp-register-form" class="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <input type="text" id="mcp-name" required placeholder="server name (e.g. starter-mcp)" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <select id="mcp-transport" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                <option value="http">http</option>
+                <option value="stdio">stdio</option>
+            </select>
+            <input type="text" id="mcp-endpoint" required placeholder="http://127.0.0.1:8098/mcp or python starter_mcp_server.py --stdio" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <button type="submit" class="btn-primary text-sm">Register MCP</button>
+        </form>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-x-auto">
+        <table class="w-full">
+            <thead class="bg-gray-50 dark:bg-gray-700">
+                <tr>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Name</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Transport</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Status / Protocol</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Discovered Tools</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Actions</th>
+                </tr>
+            </thead>
+            <tbody id="mcp-tbody" class="divide-y divide-gray-200 dark:divide-gray-700">
+                <tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">Loading MCP servers...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadMcpServers() {
+    const tbody = document.getElementById('mcp-tbody');
+    try {
+        const servers = await apiGet('/mcp/servers');
+        if (!servers.length) {
+            tbody.innerHTML = '<tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">No MCP servers registered yet. Add one above or run <code>python -m tokenguard add-mcp</code>.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = servers.map(s => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${escapeHtml(s.name)}</td>
+                <td class="px-4 py-3 text-xs font-mono">${escapeHtml(s.transport)} :: ${escapeHtml(s.endpoint)}</td>
+                <td class="px-4 py-3 text-xs">${escapeHtml(s.status)} (${escapeHtml(s.protocol_version || '-')})</td>
+                <td class="px-4 py-3 text-xs font-mono">${(s.discovered_tools || []).map(t => escapeHtml(t.name)).join(', ') || '-'}</td>
+                <td class="px-4 py-3 text-sm flex gap-2">
+                    <button type="button" data-mcp-discover="${escapeHtml(s.id)}" class="text-primary-600 hover:underline">Discover</button>
+                    <button type="button" data-mcp-delete="${escapeHtml(s.id)}" class="text-red-600 hover:underline">Delete</button>
+                </td>
+            </tr>
+        `).join('');
+        tbody.querySelectorAll('[data-mcp-discover]').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const res = await apiPost(`/mcp/servers/${encodeURIComponent(btn.getAttribute('data-mcp-discover'))}/discover`, {});
+                showToast(`MCP status: ${res.status} (${(res.discovered_tools || []).length} tools)`, res.status === 'active' ? 'success' : 'error');
+                loadMcpServers();
+            });
+        });
+        tbody.querySelectorAll('[data-mcp-delete]').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                await apiDelete(`/mcp/servers/${encodeURIComponent(btn.getAttribute('data-mcp-delete'))}`);
+                loadMcpServers();
+            });
+        });
+    } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="px-4 py-8 text-center text-red-500">Failed to load MCP servers</td></tr>';
+    }
+}
+
+document.getElementById('mcp-register-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+        await apiPost('/mcp/servers', {
+            name: document.getElementById('mcp-name').value.trim(),
+            transport: document.getElementById('mcp-transport').value,
+            endpoint: document.getElementById('mcp-endpoint').value.trim(),
+        });
+        showToast('MCP server registered', 'success');
+        loadMcpServers();
+    } catch (err) {
+        showToast('Failed to register MCP server: ' + err.message, 'error');
+    }
+});
+
+loadMcpServers();
+</script>
+{% endblock %}

@@ -38,6 +38,7 @@ from tokenguard.core.audit import list_audit_events, record_audit_event
 from tokenguard.core.logging import get_logger
 from tokenguard.core.oidc import OIDCError, oidc_client
 from tokenguard.core.onboarding import ensure_mock_provider_seeded
+from tokenguard.core.projects import export_project_bundle, import_project_bundle, parse_project_bundle
 from tokenguard.core.rbac import RoleType, create_rbac_token, delete_rbac_token, list_rbac_tokens, verify_rbac_token
 from tokenguard.core.security import (
     SecretVaultError,
@@ -58,6 +59,7 @@ from tokenguard.core.security import (
 )
 from tokenguard.evals.runner import run_eval_manifest
 from tokenguard.hitl.manager import HITLConflictError, HITLExpiredError, HITLOwnershipError, hitl_manager
+from tokenguard.mcp.manager import mcp_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import adapter_registry
 from tokenguard.providers.mock import mock_engine
@@ -69,6 +71,7 @@ from tokenguard.storage.models import (
     CacheEntry,
     CacheStatus,
     EvalRun,
+    MCPServer,
     Model,
     ProtectionEvent,
     Provider,
@@ -1847,6 +1850,131 @@ async def api_list_audit_events(
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     return await list_audit_events(session, event_type=event_type, tenant_id=tenant_id, limit=limit)
+
+
+# --- Phase 4: MCP Registry, Discovery, Governed Execution & Project Import/Export ---
+class MCPServerCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    transport: Literal["http", "stdio"] = "http"
+    endpoint: str = Field(..., min_length=1, max_length=500)
+    enabled: bool = True
+
+
+class MCPToolCallRequest(BaseModel):
+    tool_name: str = Field(..., min_length=1, max_length=120)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    session_tag: str | None = Field(None, max_length=100)
+    hitl_wait_seconds: float = Field(0.0, ge=0.0, le=300.0)
+
+
+class ProjectImportRequest(BaseModel):
+    content: str = Field(..., min_length=2, max_length=500_000)
+    format: Literal["yaml", "json"] = "yaml"
+
+
+@admin_router.get("/mcp/servers")
+async def api_list_mcp_servers(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await mcp_manager.list_servers(session)
+
+
+@admin_router.post("/mcp/servers", status_code=201, dependencies=_ADMIN_DEP)
+async def api_create_mcp_server(
+    data: MCPServerCreateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        srv = await mcp_manager.register_server(
+            session, name=data.name.strip(), transport=data.transport, endpoint=data.endpoint, enabled=data.enabled
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    principal = get_current_principal(request)
+    await record_audit_event(
+        session,
+        event_type="policy_change",
+        resource_type="mcp_server",
+        resource_id=srv.id,
+        action="register",
+        outcome="applied",
+        actor_subject=principal.subject,
+        actor_role=principal.role,
+        details={"name": srv.name, "transport": srv.transport},
+    )
+    await session.commit()
+    return mcp_manager.serialize_server(srv)
+
+
+@admin_router.delete("/mcp/servers/{server_id}", status_code=204, dependencies=_ADMIN_DEP)
+async def api_delete_mcp_server(server_id: str, session: AsyncSession = Depends(get_db)) -> None:
+    srv = await session.get(MCPServer, server_id)
+    if not srv:
+        raise HTTPException(status_code=404, detail="MCP server not found")
+    await session.delete(srv)
+    await session.commit()
+
+
+@admin_router.post("/mcp/servers/{server_id}/discover", dependencies=_OP_DEP)
+async def api_discover_mcp_server(server_id: str, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    try:
+        res = await mcp_manager.discover_server(session, server_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await session.commit()
+    return res
+
+
+@admin_router.post("/mcp/servers/{server_id}/call", dependencies=_OP_DEP)
+async def api_call_mcp_tool(
+    server_id: str,
+    data: MCPToolCallRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    principal = get_current_principal(request)
+    try:
+        res = await mcp_manager.call_tool(
+            session,
+            server_id=server_id,
+            tool_name=data.tool_name,
+            arguments=data.arguments,
+            actor_subject=principal.subject,
+            session_tag=data.session_tag,
+            hitl_wait_seconds=data.hitl_wait_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        await session.commit()
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    await session.commit()
+    return res
+
+
+@admin_router.get("/projects/export", dependencies=_ADMIN_DEP)
+async def api_export_project(
+    name: str = Query("tokenguard-project"),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await export_project_bundle(session, project_name=name)
+
+
+@admin_router.post("/projects/import", dependencies=_ADMIN_DEP)
+async def api_import_project(
+    data: ProjectImportRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    principal = get_current_principal(request)
+    try:
+        bundle = parse_project_bundle(data.content, fmt=data.format)
+        res = await import_project_bundle(session, bundle, actor_subject=principal.subject)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await session.commit()
+    return res
 
 
 router.include_router(admin_router)

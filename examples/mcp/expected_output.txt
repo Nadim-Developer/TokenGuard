@@ -1,0 +1,4 @@
+Server: starter-mcp (stdio/http, protocolVersion=2024-11-05)
+Discovered tools: ['read_inventory', 'delete_artifact']
+Safe tool call read_inventory: {'content': [{'type': 'text', 'text': 'inventory(gpu-nodes): 42'}]}
+Dangerous tool delete_artifact blocked/paused until HITL approval

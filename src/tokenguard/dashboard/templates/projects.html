@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% set title = "Agents & Projects" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6 space-y-4">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Portable Project Export (Secret-Free)</h2>
+            <p class="text-sm text-gray-500 dark:text-gray-400">Exports providers (without secrets), models, policies, tool governance, quotas, and MCP servers.</p>
+            <button id="btn-export-project" type="button" class="btn-primary text-sm">Export Current Project JSON</button>
+            <pre id="project-export-out" class="hidden bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs max-h-72 overflow-auto"></pre>
+        </div>
+
+        <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6 space-y-4">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Import Project Bundle (YAML / JSON)</h2>
+            <form id="project-import-form" class="space-y-3">
+                <select id="import-format" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                    <option value="yaml">YAML</option>
+                    <option value="json">JSON</option>
+                </select>
+                <textarea id="import-content" rows="8" required class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 font-mono text-xs" placeholder="schema: tokenguard.project/v1&#10;name: my-agent"></textarea>
+                <button type="submit" class="btn-primary text-sm">Import Bundle</button>
+            </form>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById('btn-export-project')?.addEventListener('click', async () => {
+    try {
+        const bundle = await apiGet('/projects/export');
+        const pre = document.getElementById('project-export-out');
+        pre.textContent = JSON.stringify(bundle, null, 2);
+        pre.classList.remove('hidden');
+        showToast('Project exported cleanly', 'success');
+    } catch (err) {
+        showToast('Export failed: ' + err.message, 'error');
+    }
+});
+
+document.getElementById('project-import-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+        const res = await apiPost('/projects/import', {
+            format: document.getElementById('import-format').value,
+            content: document.getElementById('import-content').value,
+        });
+        showToast('Imported: ' + JSON.stringify(res.created), 'success');
+    } catch (err) {
+        showToast('Import failed: ' + err.message, 'error');
+    }
+});
+</script>
+{% endblock %}

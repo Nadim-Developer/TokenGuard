@@ -1,0 +1,2 @@
+Model: tg-mock
+Content: [tg-mock:tg-mock] Deterministic response for: Summarize local agent safety policies.

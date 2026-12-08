@@ -1,0 +1,2 @@
+Steps: ['planner', 'tool:fetch_metrics', 'summarize']
+Final: [tg-mock:tg-mock] Completed tool step. Output summary: {"cpu_pct": 18.4, "healthy": true}
