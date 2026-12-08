@@ -1,0 +1,22 @@
+name: TokenGuard Evaluation Action
+description: Run TokenGuard deterministic or gateway evaluations in CI.
+inputs:
+  manifest:
+    description: Path to YAML/JSON evaluation manifest
+    required: true
+    default: examples/evaluation/tokenguard.eval.yaml
+  base_url:
+    description: Optional TokenGuard /v1 URL (runs local MockEngine when empty)
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Run TokenGuard Eval
+      shell: bash
+      run: |
+        ARGS="${{ inputs.manifest }} --no-save --format table"
+        if [ -n "${{ inputs.base_url }}" ]; then
+          ARGS="$ARGS --base-url ${{ inputs.base_url }}"
+        fi
+        python -m tokenguard eval $ARGS

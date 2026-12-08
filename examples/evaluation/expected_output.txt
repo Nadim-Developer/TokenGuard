@@ -1,0 +1,4 @@
+Eval Suite: tokenguard-golden-baseline | Status: PASSED | Passed: 3/3 | Tokens: ...
+  [PASS] deterministic-text-response (...)
+  [PASS] structured-json-contract (...)
+  [PASS] tool-invocation-routing (...)

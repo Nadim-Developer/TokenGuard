@@ -337,5 +337,105 @@ def doctor() -> None:
     asyncio.run(_check())
 
 
+@cli.group()
+def trace() -> None:
+    """Inspect and deterministically replay recorded agent traces."""
+
+
+@trace.command("list")
+@click.option("--limit", default=20, type=int, help="Maximum traces to show")
+def trace_list(limit: int) -> None:
+    """List recent recorded traces from local storage."""
+    import asyncio
+    import json
+
+    from sqlalchemy import desc, select
+
+    from tokenguard.storage.database import get_session, init_database
+    from tokenguard.storage.models import TraceRecord
+    from tokenguard.traces.engine import serialize_trace
+
+    async def _list() -> list[dict[str, object]]:
+        await init_database()
+        async with get_session() as session:
+            rows = (
+                (await session.execute(select(TraceRecord).order_by(desc(TraceRecord.created_at)).limit(limit)))
+                .scalars()
+                .all()
+            )
+            return [serialize_trace(t) for t in rows]
+
+    click.echo(json.dumps(asyncio.run(_list()), indent=2))
+
+
+@trace.command("replay")
+@click.argument("trace_id")
+@click.option("--model", default="tg-mock", help="Target model for deterministic replay")
+@click.option("--mock-response", default=None, help="Optional mock response text override")
+def trace_replay(trace_id: str, model: str, mock_response: str | None) -> None:
+    """Deterministically replay a recorded trace against MockEngine."""
+    import asyncio
+    import json
+
+    from tokenguard.providers.mock import mock_engine
+    from tokenguard.storage.database import get_session, init_database
+    from tokenguard.traces.engine import replay_trace_deterministic
+
+    async def _replay() -> dict[str, object]:
+        await init_database()
+        if mock_response is not None:
+            mock_engine.configure(default_response=mock_response)
+        async with get_session() as session:
+            return await replay_trace_deterministic(session, trace_id, target_model=model)
+
+    try:
+        res = asyncio.run(_replay())
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("eval")
+@click.argument("manifest_path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--base-url", default=None, help="Optional TokenGuard /v1 URL (uses local MockEngine if omitted)")
+@click.option("--format", "output_format", type=click.Choice(["table", "json"]), default="table")
+@click.option("--no-save", is_flag=True, help="Do not persist EvalRun into local database")
+def eval_cmd(manifest_path: str, base_url: str | None, output_format: str, no_save: bool) -> None:
+    """Run an evaluation manifest locally or in CI and exit non-zero on assertion failure."""
+    import asyncio
+    import json
+
+    from tokenguard.evals.runner import load_eval_manifest, run_eval_manifest
+    from tokenguard.storage.database import get_session, init_database
+
+    manifest = load_eval_manifest(Path(manifest_path))
+
+    async def _run() -> dict[str, object]:
+        if no_save:
+            return await run_eval_manifest(manifest, manifest_path=manifest_path, base_url=base_url)
+        await init_database()
+        async with get_session() as session:
+            res = await run_eval_manifest(manifest, manifest_path=manifest_path, base_url=base_url, session=session)
+            await session.commit()
+            return res
+
+    res = asyncio.run(_run())
+    if output_format == "json":
+        click.echo(json.dumps(res, indent=2))
+    else:
+        click.echo(
+            f"Eval Suite: {res['suite_name']} | Status: {str(res['status']).upper()} | "
+            f"Passed: {res['passed_cases']}/{res['total_cases']} | Tokens: {res['total_tokens']} | "
+            f"Duration: {res['duration_ms']}ms"
+        )
+        for item in res["results"]:  # type: ignore[attr-defined]
+            mark = "PASS" if item["passed"] else "FAIL"
+            click.echo(f"  [{mark}] {item['id']} ({item['latency_ms']}ms, {item['total_tokens']} tok)")
+            for fmsg in item["failures"]:
+                click.echo(f"      - {fmsg}")
+    if res["status"] != "passed":
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
     cli()

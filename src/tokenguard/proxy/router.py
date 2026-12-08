@@ -8,6 +8,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -40,6 +41,88 @@ from tokenguard.storage.models import (
     RequestStatus,
     RoutingDecision,
 )
+from tokenguard.traces.engine import record_trace
+
+
+def _build_trace_spans(
+    *,
+    latency_ms: int,
+    provider_name: str | None = None,
+    upstream_latency_ms: int | None = None,
+    routing_decision: str | None = None,
+    cache_status: str | None = None,
+    protection_signal: str | None = None,
+    response_body: dict[str, Any] | None = None,
+    status: str = "completed",
+) -> list[dict[str, Any]]:
+    spans: list[dict[str, Any]] = [
+        {
+            "span_type": "ingress",
+            "name": "gateway_ingress",
+            "status": "ok",
+            "duration_ms": min(latency_ms, 5),
+            "attributes": {},
+        }
+    ]
+    if protection_signal:
+        spans.append(
+            {
+                "span_type": "protection",
+                "name": f"guard:{protection_signal}",
+                "status": "blocked" if status == "blocked" else "ok",
+                "duration_ms": 1,
+                "attributes": {"signal": protection_signal},
+            }
+        )
+    if cache_status:
+        spans.append(
+            {
+                "span_type": "cache",
+                "name": f"cache:{cache_status}",
+                "status": "ok",
+                "duration_ms": 1,
+                "attributes": {"cache_status": cache_status},
+            }
+        )
+    if routing_decision:
+        spans.append(
+            {
+                "span_type": "routing",
+                "name": f"route:{routing_decision}",
+                "status": "ok",
+                "duration_ms": 1,
+                "attributes": {"provider": provider_name, "decision": routing_decision},
+            }
+        )
+    if provider_name:
+        spans.append(
+            {
+                "span_type": "provider",
+                "name": f"provider:{provider_name}",
+                "status": "ok" if status == "completed" else "error",
+                "duration_ms": upstream_latency_ms if upstream_latency_ms is not None else latency_ms,
+                "attributes": {"provider": provider_name},
+            }
+        )
+    if isinstance(response_body, dict):
+        for ch in response_body.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            msg = ch.get("message") or {}
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn_name = str((tc.get("function") or {}).get("name", "unknown"))
+                    spans.append(
+                        {
+                            "span_type": "tool",
+                            "name": f"tool_call:{fn_name}",
+                            "status": "ok",
+                            "duration_ms": 0,
+                            "attributes": {"tool_name": fn_name, "tool_call_id": tc.get("id")},
+                        }
+                    )
+    return spans
+
 
 logger = get_logger(__name__)
 
@@ -282,6 +365,34 @@ async def proxy_request(
         request_record.error_message = str(quota_eval["reason"] or "Budget quota exceeded")
         request_record.completed_at = datetime.now(UTC)
         request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+        await record_trace(
+            session=session,
+            correlation_id=ctx.correlation_id,
+            session_tag=ctx.session_tag,
+            agent_tag=ctx.agent_tag,
+            tenant_id=tenant_id,
+            request_method=request.method,
+            request_path=full_path,
+            requested_model=requested_model,
+            selected_model=requested_model,
+            provider_name=None,
+            routing_decision="blocked",
+            status="blocked",
+            status_code=403,
+            latency_ms=request_record.latency_ms or 0,
+            prompt_tokens=est_tokens,
+            completion_tokens=0,
+            total_tokens=est_tokens,
+            estimated_cost_usd=Decimal("0"),
+            request_body=body,
+            response_body={"error": request_record.error_message},
+            spans_data=_build_trace_spans(
+                latency_ms=request_record.latency_ms or 0,
+                protection_signal="budget_quota",
+                status="blocked",
+            ),
+            capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
+        )
         metrics_registry.record_protection("block")
         metrics_registry.record_request(
             request.method, 403, None, requested_model, (request_record.latency_ms or 0) / 1000.0
@@ -365,6 +476,34 @@ async def proxy_request(
                 request_record.error_message = protection.reason
                 request_record.completed_at = datetime.now(UTC)
                 request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+                await record_trace(
+                    session=session,
+                    correlation_id=ctx.correlation_id,
+                    session_tag=ctx.session_tag,
+                    agent_tag=ctx.agent_tag,
+                    tenant_id=tenant_id,
+                    request_method=request.method,
+                    request_path=full_path,
+                    requested_model=requested_model,
+                    selected_model=requested_model,
+                    provider_name=None,
+                    routing_decision="blocked",
+                    status=request_record.status.value,
+                    status_code=429 if protection.signal_type in ("loop", "frequency") else 403,
+                    latency_ms=request_record.latency_ms or 0,
+                    prompt_tokens=est_tokens,
+                    completion_tokens=0,
+                    total_tokens=est_tokens,
+                    estimated_cost_usd=Decimal("0"),
+                    request_body=body,
+                    response_body={"error": protection.reason},
+                    spans_data=_build_trace_spans(
+                        latency_ms=request_record.latency_ms or 0,
+                        protection_signal=str(protection.signal_type),
+                        status="blocked",
+                    ),
+                    capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
+                )
                 await session.commit()
                 return Response(
                     content=json.dumps(
@@ -420,6 +559,30 @@ async def proxy_request(
                 session_tag=ctx.session_tag,
                 cache_hit=True,
                 quality="cached",
+            )
+            await record_trace(
+                session=session,
+                correlation_id=ctx.correlation_id,
+                session_tag=ctx.session_tag,
+                agent_tag=ctx.agent_tag,
+                tenant_id=tenant_id,
+                request_method=request.method,
+                request_path=full_path,
+                requested_model=requested_model,
+                selected_model=requested_model,
+                provider_name="cache",
+                routing_decision="cache",
+                status="cached",
+                status_code=cached_payload.get("status_code", 200),
+                latency_ms=request_record.latency_ms or 0,
+                prompt_tokens=cached_tokens,
+                completion_tokens=0,
+                total_tokens=cached_tokens,
+                estimated_cost_usd=Decimal("0"),
+                request_body=body,
+                response_body=cached_payload.get("body"),
+                spans_data=_build_trace_spans(latency_ms=request_record.latency_ms or 0, cache_status="hit"),
+                capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
             )
             metrics_registry.record_cache_hit("exact")
             metrics_registry.record_tokens(requested_model, 0, 0, cached_tokens)
@@ -671,6 +834,39 @@ async def proxy_request(
                                     quality=quality,
                                 )
                                 rec.estimated_cost_usd = cost
+                                await record_trace(
+                                    session=finish_sess,
+                                    correlation_id=rec.correlation_id,
+                                    session_tag=sess_tag,
+                                    agent_tag=rec.agent_tag,
+                                    tenant_id=str((rec.request_metadata or {}).get("tenant_id") or "default"),
+                                    request_method=req_obj.method,
+                                    request_path=rec.request_path,
+                                    requested_model=rec.requested_model,
+                                    selected_model=sel_model,
+                                    provider_name=prov_id,
+                                    routing_decision=rec.routing_decision.value if rec.routing_decision else "primary",
+                                    status=rec.status.value,
+                                    status_code=200 if not (stream_failed or disconnected) else 500,
+                                    latency_ms=rec.latency_ms or 0,
+                                    prompt_tokens=p_tok,
+                                    completion_tokens=c_tok,
+                                    total_tokens=t_tok,
+                                    estimated_cost_usd=cost,
+                                    request_body=body,
+                                    response_body={"streamed": True, "chunks": acc.chunks_streamed},
+                                    spans_data=_build_trace_spans(
+                                        latency_ms=rec.latency_ms or 0,
+                                        provider_name=prov_id,
+                                        routing_decision=(
+                                            rec.routing_decision.value if rec.routing_decision else "primary"
+                                        ),
+                                        status=rec.status.value,
+                                    ),
+                                    capture_content_header=(
+                                        headers_lower.get("x-tokenguard-capture-content") == "true"
+                                    ),
+                                )
                                 metrics_registry.record_tokens(sel_model, p_tok, c_tok, acc.cached_tokens or 0)
                                 metrics_registry.record_cost(prov_id, float(cost))
                                 metrics_registry.record_request(
@@ -773,6 +969,38 @@ async def proxy_request(
                 request_record.error_code = f"HTTP_{provider_response.status_code}"
                 request_record.error_message = redact_secret_text(json.dumps(provider_response.body or {}))
 
+            await record_trace(
+                session=session,
+                correlation_id=ctx.correlation_id,
+                session_tag=ctx.session_tag,
+                agent_tag=ctx.agent_tag,
+                tenant_id=tenant_id,
+                request_method=request.method,
+                request_path=full_path,
+                requested_model=requested_model,
+                selected_model=request_record.selected_model,
+                provider_name=provider.name,
+                routing_decision=effective_decision.value,
+                status=request_record.status.value,
+                status_code=provider_response.status_code,
+                latency_ms=request_record.latency_ms or 0,
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                total_tokens=t_tokens,
+                estimated_cost_usd=Decimal(str(request_record.estimated_cost_usd or 0)),
+                request_body=body,
+                response_body=provider_response.body,
+                spans_data=_build_trace_spans(
+                    latency_ms=request_record.latency_ms or 0,
+                    provider_name=provider.name,
+                    upstream_latency_ms=provider_response.upstream_latency_ms,
+                    routing_decision=effective_decision.value,
+                    cache_status="miss" if cacheable else None,
+                    response_body=provider_response.body,
+                    status=request_record.status.value,
+                ),
+                capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
+            )
             await session.commit()
             metrics_registry.record_request(
                 request.method,

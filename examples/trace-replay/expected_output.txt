@@ -1,0 +1,2 @@
+Original: [tg-mock:tg-mock] Deterministic response for: Verify replay snapshot
+Replayed: v2 deterministic replay (differs=True)

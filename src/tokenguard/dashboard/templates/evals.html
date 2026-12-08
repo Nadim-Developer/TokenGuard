@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% set title = "Evaluations" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Deterministic & Gateway Evaluations</h2>
+            <p class="text-sm text-gray-500 dark:text-gray-400">Run repeatable assertions locally via MockEngine or in CI using <code>tokenguard eval</code>.</p>
+        </div>
+        <button id="btn-run-sample-eval" type="button" class="btn-primary text-sm">Run Quick Sample Eval</button>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-x-auto">
+        <table class="w-full">
+            <thead class="bg-gray-50 dark:bg-gray-700">
+                <tr>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Time</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Suite</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Model</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Status</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Cases</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Tokens</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Duration</th>
+                </tr>
+            </thead>
+            <tbody id="evals-tbody" class="divide-y divide-gray-200 dark:divide-gray-700">
+                <tr><td colspan="7" class="px-4 py-8 text-center text-gray-500">Loading evaluation runs...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadEvalRuns() {
+    const tbody = document.getElementById('evals-tbody');
+    try {
+        const runs = await apiGet('/evals?limit=30');
+        if (!runs.length) {
+            tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-8 text-center text-gray-500">No evaluation runs yet. Click "Run Quick Sample Eval" or run <code>python -m tokenguard eval examples/evaluation/tokenguard.eval.yaml</code>.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = runs.map(r => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">${escapeHtml(timeAgo(r.created_at))}</td>
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${escapeHtml(r.suite_name)}</td>
+                <td class="px-4 py-3 text-sm font-mono">${escapeHtml(r.target_model)}</td>
+                <td class="px-4 py-3 text-sm"><span class="px-2 py-0.5 rounded-full text-xs ${r.status === 'passed' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}">${escapeHtml(r.status)}</span></td>
+                <td class="px-4 py-3 text-sm font-mono">${escapeHtml(r.passed_cases)}/${escapeHtml(r.total_cases)}</td>
+                <td class="px-4 py-3 text-sm font-mono">${formatNumber(r.total_tokens || 0)}</td>
+                <td class="px-4 py-3 text-sm">${formatDuration(r.duration_ms || 0)}</td>
+            </tr>
+        `).join('');
+    } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-8 text-center text-red-500">Failed to load evaluations</td></tr>';
+    }
+}
+
+document.getElementById('btn-run-sample-eval')?.addEventListener('click', async () => {
+    try {
+        const res = await apiPost('/evals/run', {
+            suite: 'dashboard-sample-check',
+            target_model: 'tg-mock',
+            cases: [
+                {
+                    id: 'basic-greeting',
+                    prompt: 'Check control plane readiness',
+                    assertions: { contains: 'Deterministic response', max_tokens: 200 }
+                }
+            ]
+        });
+        showToast(`Eval ${res.status}: ${res.passed_cases}/${res.total_cases} passed`, res.status === 'passed' ? 'success' : 'error');
+        loadEvalRuns();
+    } catch (err) {
+        showToast('Eval run failed: ' + err.message, 'error');
+    }
+});
+
+loadEvalRuns();
+</script>
+{% endblock %}

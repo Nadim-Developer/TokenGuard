@@ -1,0 +1,40 @@
+suite: tokenguard-golden-baseline
+target_model: tg-mock
+cases:
+  - id: deterministic-text-response
+    prompt: Summarize deployment health status
+    assertions:
+      status_code: 200
+      contains: "Deterministic response"
+      not_contains: "Traceback"
+      max_tokens: 150
+      max_cost_usd: 0.01
+
+  - id: structured-json-contract
+    prompt: Return JSON readiness summary
+    response_format:
+      type: json_object
+    assertions:
+      status_code: 200
+      json_schema:
+        type: object
+        required:
+          - ok
+          - model
+        properties:
+          ok:
+            type: boolean
+          model:
+            type: string
+
+  - id: tool-invocation-routing
+    prompt: "tool: inspect sandbox inventory"
+    tools:
+      - type: function
+        function:
+          name: inspect_inventory
+          parameters:
+            type: object
+    assertions:
+      status_code: 200
+      tool_called: inspect_inventory

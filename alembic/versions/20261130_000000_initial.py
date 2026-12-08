@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import JSON
+
+from alembic import op
 
 # revision identifiers
 revision = "20261130_000000_initial"
@@ -30,7 +31,13 @@ def upgrade() -> None:
         sa.Column("priority", sa.Integer, default=0, nullable=False),
         sa.Column("config", JSON, default=dict, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now(), nullable=False),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.func.now(),
+            onupdate=sa.func.now(),
+            nullable=False,
+        ),
         sa.Column("last_tested_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_error", sa.Text, nullable=True),
     )
@@ -40,7 +47,9 @@ def upgrade() -> None:
     op.create_table(
         "models",
         sa.Column("id", sa.String(36), primary_key=True),
-        sa.Column("provider_id", sa.String(36), sa.ForeignKey("providers.id", ondelete="CASCADE"), nullable=False, index=True),
+        sa.Column(
+            "provider_id", sa.String(36), sa.ForeignKey("providers.id", ondelete="CASCADE"), nullable=False, index=True
+        ),
         sa.Column("model_name", sa.String(200), nullable=False),
         sa.Column("display_name", sa.String(200), nullable=True),
         sa.Column("capabilities", JSON, default=dict, nullable=False),
@@ -54,7 +63,13 @@ def upgrade() -> None:
         sa.Column("enabled", sa.Boolean, default=True, nullable=False),
         sa.Column("deprecated", sa.Boolean, default=False, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now(), nullable=False),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.func.now(),
+            onupdate=sa.func.now(),
+            nullable=False,
+        ),
         sa.UniqueConstraint("provider_id", "model_name", name="uq_provider_model"),
     )
     op.create_index("ix_models_enabled_provider", "models", ["enabled", "provider_id"])
@@ -71,7 +86,13 @@ def upgrade() -> None:
         sa.Column("enabled", sa.Boolean, default=True, nullable=False),
         sa.Column("priority", sa.Integer, default=0, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now(), nullable=False),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.func.now(),
+            onupdate=sa.func.now(),
+            nullable=False,
+        ),
     )
 
     # Request Records table
@@ -83,7 +104,13 @@ def upgrade() -> None:
         sa.Column("agent_tag", sa.String(100), nullable=True, index=True),
         sa.Column("requested_model", sa.String(200), nullable=True),
         sa.Column("selected_model", sa.String(200), nullable=True),
-        sa.Column("selected_provider_id", sa.String(36), sa.ForeignKey("providers.id", ondelete="SET NULL"), nullable=True, index=True),
+        sa.Column(
+            "selected_provider_id",
+            sa.String(36),
+            sa.ForeignKey("providers.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
         sa.Column("request_path", sa.String(200), nullable=False),
         sa.Column("request_method", sa.String(10), nullable=False),
         sa.Column("status", sa.String(20), default="received", nullable=False, index=True),
@@ -119,7 +146,13 @@ def upgrade() -> None:
     op.create_table(
         "usage_estimates",
         sa.Column("id", sa.String(36), primary_key=True),
-        sa.Column("request_id", sa.String(36), sa.ForeignKey("request_records.id", ondelete="CASCADE"), nullable=False, index=True),
+        sa.Column(
+            "request_id",
+            sa.String(36),
+            sa.ForeignKey("request_records.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
         sa.Column("input_tokens", sa.Integer, nullable=False),
         sa.Column("output_tokens", sa.Integer, nullable=False),
         sa.Column("input_price_per_million", sa.Numeric(10, 4), nullable=False),
@@ -136,7 +169,13 @@ def upgrade() -> None:
     op.create_table(
         "protection_events",
         sa.Column("id", sa.String(36), primary_key=True),
-        sa.Column("request_id", sa.String(36), sa.ForeignKey("request_records.id", ondelete="SET NULL"), nullable=True, index=True),
+        sa.Column(
+            "request_id",
+            sa.String(36),
+            sa.ForeignKey("request_records.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
         sa.Column("session_tag", sa.String(100), nullable=True, index=True),
         sa.Column("agent_tag", sa.String(100), nullable=True, index=True),
         sa.Column("signal_type", sa.String(50), nullable=False),
@@ -159,7 +198,9 @@ def upgrade() -> None:
         sa.Column("id", sa.String(36), primary_key=True),
         sa.Column("key_hash", sa.String(64), unique=True, nullable=False, index=True),
         sa.Column("scope", sa.String(100), nullable=False, default="global", index=True),
-        sa.Column("model_id", sa.String(36), sa.ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True),
+        sa.Column(
+            "model_id", sa.String(36), sa.ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True
+        ),
         sa.Column("policy_version", sa.String(50), nullable=True),
         sa.Column("request_method", sa.String(10), nullable=False),
         sa.Column("request_path", sa.String(200), nullable=False),
@@ -188,7 +229,13 @@ def upgrade() -> None:
         sa.Column("value_type", sa.String(20), default="string", nullable=False),
         sa.Column("description", sa.Text, nullable=True),
         sa.Column("is_secret", sa.Boolean, default=False, nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now(), nullable=False),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.func.now(),
+            onupdate=sa.func.now(),
+            nullable=False,
+        ),
     )
 
     # Agent Sessions table

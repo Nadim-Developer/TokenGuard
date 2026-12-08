@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% set title = "Traces & Replay" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+            <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Agent Trace Timeline & Deterministic Replay</h2>
+            <p class="text-sm text-gray-500 dark:text-gray-400">Redacted metadata by default; prompt capture is opt-in. Replay deterministically via tg-mock.</p>
+        </div>
+        <button id="btn-refresh-traces" type="button" class="btn-secondary text-sm">Refresh</button>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-x-auto">
+        <table class="w-full">
+            <thead class="bg-gray-50 dark:bg-gray-700">
+                <tr>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Time</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Model / Provider</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Decision</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Status</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Tokens</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Latency</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Capture</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Actions</th>
+                </tr>
+            </thead>
+            <tbody id="traces-tbody" class="divide-y divide-gray-200 dark:divide-gray-700">
+                <tr><td colspan="8" class="px-4 py-8 text-center text-gray-500">Loading traces...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadTraces() {
+    const tbody = document.getElementById('traces-tbody');
+    try {
+        const rows = await apiGet('/traces?limit=50');
+        if (!rows.length) {
+            tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-gray-500">No traces yet. Send a request to <code>/v1/chat/completions</code> with <code>model: "tg-mock"</code>.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = rows.map(t => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm text-gray-700 dark:text-gray-300">${escapeHtml(timeAgo(t.created_at))}</td>
+                <td class="px-4 py-3 text-sm font-mono text-gray-900 dark:text-white">${escapeHtml(t.selected_model || t.requested_model || '-')} <span class="text-xs text-gray-400">(${escapeHtml(t.provider_name || '-')})</span></td>
+                <td class="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">${escapeHtml(t.routing_decision || '-')}</td>
+                <td class="px-4 py-3 text-sm"><span class="px-2 py-0.5 rounded-full text-xs bg-blue-100 text-blue-800">${escapeHtml(t.status)} (${escapeHtml(t.status_code)})</span></td>
+                <td class="px-4 py-3 text-sm font-mono">${formatNumber(t.total_tokens || 0)}</td>
+                <td class="px-4 py-3 text-sm">${t.latency_ms != null ? formatDuration(t.latency_ms) : '-'}</td>
+                <td class="px-4 py-3 text-xs font-mono text-gray-500">${escapeHtml(t.capture_mode)}</td>
+                <td class="px-4 py-3 text-sm flex gap-2">
+                    <button type="button" data-trace-view="${escapeHtml(t.id)}" class="text-primary-600 hover:underline">Spans</button>
+                    <button type="button" data-trace-replay="${escapeHtml(t.id)}" class="text-emerald-600 hover:underline">Replay</button>
+                </td>
+            </tr>
+        `).join('');
+        tbody.querySelectorAll('[data-trace-view]').forEach(btn => {
+            btn.addEventListener('click', () => viewTraceDetail(btn.getAttribute('data-trace-view')));
+        });
+        tbody.querySelectorAll('[data-trace-replay]').forEach(btn => {
+            btn.addEventListener('click', () => replayTrace(btn.getAttribute('data-trace-replay')));
+        });
+    } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-red-500">Failed to load traces</td></tr>';
+    }
+}
+
+async function viewTraceDetail(id) {
+    const tr = await apiGet(`/traces/${encodeURIComponent(id)}`);
+    const spansHtml = (tr.spans || []).map(s => `
+        <div class="border-l-2 border-primary-500 pl-3 py-1 text-sm">
+            <div class="font-medium text-gray-900 dark:text-white">${escapeHtml(s.span_type)} :: ${escapeHtml(s.name)} (${escapeHtml(s.duration_ms)}ms)</div>
+            <div class="text-xs text-gray-500 font-mono">${escapeHtml(JSON.stringify(s.attributes || {}))}</div>
+        </div>
+    `).join('');
+    showModal(`
+        <div class="p-6 space-y-4">
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Trace Timeline: ${escapeHtml(tr.correlation_id)}</h3>
+            <div class="space-y-2">${spansHtml || '<p class="text-sm text-gray-500">No spans recorded.</p>'}</div>
+            <div>
+                <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Redacted Request Payload</h4>
+                <pre class="bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-x-auto">${escapeHtml(JSON.stringify(tr.redacted_request, null, 2))}</pre>
+            </div>
+            <div>
+                <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Redacted Response Payload</h4>
+                <pre class="bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-x-auto">${escapeHtml(JSON.stringify(tr.redacted_response, null, 2))}</pre>
+            </div>
+            <div class="text-right"><button type="button" onclick="closeModal(this.closest('.fixed'))" class="btn-secondary text-sm">Close</button></div>
+        </div>
+    `);
+}
+
+async function replayTrace(id) {
+    try {
+        const res = await apiPost(`/traces/${encodeURIComponent(id)}/replay`, { target_model: 'tg-mock' });
+        showToast(`Replay succeeded (${res.tokens.total_tokens} tokens, differs=${res.differs})`, 'success');
+        loadTraces();
+    } catch (err) {
+        showToast('Replay failed: ' + err.message, 'error');
+    }
+}
+
+document.getElementById('btn-refresh-traces')?.addEventListener('click', loadTraces);
+loadTraces();
+</script>
+{% endblock %}

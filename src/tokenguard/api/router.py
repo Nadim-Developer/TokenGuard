@@ -55,6 +55,7 @@ from tokenguard.core.security import (
     verify_admin_token,
     verify_session_cookie,
 )
+from tokenguard.evals.runner import run_eval_manifest
 from tokenguard.hitl.manager import HITLConflictError, HITLExpiredError, HITLOwnershipError, hitl_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import adapter_registry
@@ -66,6 +67,7 @@ from tokenguard.storage.models import (
     AgentSession,
     CacheEntry,
     CacheStatus,
+    EvalRun,
     Model,
     ProtectionEvent,
     Provider,
@@ -75,8 +77,10 @@ from tokenguard.storage.models import (
     RequestStatus,
     RoutingPolicy,
     Setting,
+    TraceRecord,
     UsageEstimate,
 )
+from tokenguard.traces.engine import replay_trace_deterministic, serialize_trace
 
 logger = get_logger(__name__)
 _PROCESS_START_TIME = time.monotonic()
@@ -1649,6 +1653,129 @@ async def api_reset_mock_config() -> dict[str, Any]:
 async def api_seed_mock_provider() -> dict[str, Any]:
     """Idempotently seed local-mock provider and starter models."""
     return await ensure_mock_provider_seeded()
+
+
+# --- Traces, Deterministic Replay & Evaluations ---
+class TraceReplayRequest(BaseModel):
+    target_model: str | None = Field("tg-mock", max_length=120)
+    override_body: dict[str, Any] | None = None
+
+
+class EvalRunRequest(BaseModel):
+    suite: str = Field("inline-eval", min_length=1, max_length=120)
+    target_model: str = Field("tg-mock", min_length=1, max_length=120)
+    cases: list[dict[str, Any]] = Field(..., min_length=1)
+
+
+@admin_router.get("/traces")
+async def api_list_traces(
+    limit: int = Query(50, ge=1, le=200),
+    session_tag: str | None = Query(None),
+    agent_tag: str | None = Query(None),
+    model: str | None = Query(None),
+    status: str | None = Query(None),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    query = select(TraceRecord).order_by(desc(TraceRecord.created_at)).limit(limit)
+    if session_tag:
+        query = query.where(TraceRecord.session_tag == session_tag)
+    if agent_tag:
+        query = query.where(TraceRecord.agent_tag == agent_tag)
+    if model:
+        query = query.where(or_(TraceRecord.requested_model == model, TraceRecord.selected_model == model))
+    if status:
+        query = query.where(TraceRecord.status == status)
+    res = await session.execute(query)
+    return [serialize_trace(t, include_spans=False) for t in res.scalars().all()]
+
+
+@admin_router.get("/traces/{trace_id}")
+async def api_get_trace(trace_id: str, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    from sqlalchemy.orm import selectinload
+
+    res = await session.execute(
+        select(TraceRecord).where(TraceRecord.id == trace_id).options(selectinload(TraceRecord.spans))
+    )
+    trace = res.scalar_one_or_none()
+    if not trace:
+        raise HTTPException(status_code=404, detail="Trace not found")
+    return serialize_trace(trace, include_spans=True)
+
+
+@admin_router.post("/traces/{trace_id}/replay", dependencies=_OP_DEP)
+async def api_replay_trace(
+    trace_id: str,
+    data: TraceReplayRequest | None = Body(default=None),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    req = data or TraceReplayRequest(target_model="tg-mock")
+    try:
+        return await replay_trace_deterministic(
+            session,
+            trace_id,
+            override_body=req.override_body,
+            target_model=req.target_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@admin_router.get("/evals")
+async def api_list_eval_runs(
+    limit: int = Query(30, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    res = await session.execute(select(EvalRun).order_by(desc(EvalRun.created_at)).limit(limit))
+    return [
+        {
+            "id": e.id,
+            "suite_name": e.suite_name,
+            "manifest_path": e.manifest_path,
+            "target_model": e.target_model,
+            "total_cases": e.total_cases,
+            "passed_cases": e.passed_cases,
+            "failed_cases": e.failed_cases,
+            "total_tokens": e.total_tokens,
+            "total_cost_usd": float(e.total_cost_usd),
+            "duration_ms": e.duration_ms,
+            "status": e.status,
+            "results": e.results,
+            "created_at": e.created_at.isoformat() if e.created_at else None,
+        }
+        for e in res.scalars().all()
+    ]
+
+
+@admin_router.get("/evals/{run_id}")
+async def api_get_eval_run(run_id: str, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    run = await session.get(EvalRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Eval run not found")
+    return {
+        "id": run.id,
+        "suite_name": run.suite_name,
+        "manifest_path": run.manifest_path,
+        "target_model": run.target_model,
+        "total_cases": run.total_cases,
+        "passed_cases": run.passed_cases,
+        "failed_cases": run.failed_cases,
+        "total_tokens": run.total_tokens,
+        "total_cost_usd": float(run.total_cost_usd),
+        "duration_ms": run.duration_ms,
+        "status": run.status,
+        "results": run.results,
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+    }
+
+
+@admin_router.post("/evals/run", dependencies=_OP_DEP)
+async def api_run_eval(
+    data: EvalRunRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = await run_eval_manifest(data.model_dump(), manifest_path="api", session=session)
+    await session.commit()
+    return res
 
 
 router.include_router(admin_router)

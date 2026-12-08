@@ -171,6 +171,9 @@ class ObservabilitySettings(BaseSettings):
     metrics_enabled: bool = True
     metrics_auth_required: bool = False
     tracing_enabled: bool = True
+    capture_prompts: bool = False
+    telemetry_export_enabled: bool = False
+    otlp_endpoint: str = ""
 
 
 class AlertSettings(BaseSettings):

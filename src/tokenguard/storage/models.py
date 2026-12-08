@@ -408,3 +408,85 @@ class AgentSession(Base):
     budget_exceeded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     session_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict, nullable=False)
+
+
+class TraceRecord(Base):
+    """Correlated request trace metadata and optional redacted capture."""
+
+    __tablename__ = "traces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    correlation_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    session_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    agent_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", nullable=False, index=True)
+    parent_trace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    replay_source_trace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+
+    request_method: Mapped[str] = mapped_column(String(10), default="POST", nullable=False)
+    request_path: Mapped[str] = mapped_column(String(500), default="/v1/chat/completions", nullable=False)
+    requested_model: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
+    selected_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    provider_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    routing_decision: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="completed", nullable=False, index=True)
+    status_code: Mapped[int] = mapped_column(Integer, default=200, nullable=False)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=0, nullable=False)
+
+    capture_mode: Mapped[str] = mapped_column(String(32), default="redacted_metadata", nullable=False)
+    redacted_request: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    redacted_response: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+
+    spans: Mapped[list[TraceSpan]] = relationship(
+        "TraceSpan", back_populates="trace", cascade="all, delete-orphan", order_by="TraceSpan.started_at"
+    )
+
+
+class TraceSpan(Base):
+    """Individual span inside a TraceRecord (ingress, protection, cache, routing, provider, tool, mcp)."""
+
+    __tablename__ = "trace_spans"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    trace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("traces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    parent_span_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    span_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="ok", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    attributes: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+
+    trace: Mapped[TraceRecord] = relationship("TraceRecord", back_populates="spans")
+
+
+class EvalRun(Base):
+    """Stored evaluation run outcome and assertion breakdown."""
+
+    __tablename__ = "eval_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    suite_name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    manifest_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    target_model: Mapped[str] = mapped_column(String(120), default="tg-mock", nullable=False)
+    total_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    passed_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_cases: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=0, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="passed", nullable=False, index=True)
+    results: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )

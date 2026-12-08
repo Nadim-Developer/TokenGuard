@@ -156,3 +156,31 @@ async def dashboard_logs(request: Request) -> HTMLResponse:
             "app_version": settings.app_version,
         },
     )
+
+
+@router.get("/traces", response_class=HTMLResponse)
+async def dashboard_traces(request: Request) -> HTMLResponse:
+    """Trace timeline and deterministic replay page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "traces.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )
+
+
+@router.get("/evals", response_class=HTMLResponse)
+async def dashboard_evals(request: Request) -> HTMLResponse:
+    """Evaluations runner and assertion results page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "evals.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )
