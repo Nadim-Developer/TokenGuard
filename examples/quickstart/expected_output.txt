@@ -1,0 +1,4 @@
+Model: tg-mock
+Response: [tg-mock:tg-mock] Deterministic response for: Explain TokenGuard in one sentence.
+Usage: {'prompt_tokens': ..., 'completion_tokens': ..., 'total_tokens': ..., 'cost': 0.0}
+Header X-TokenGuard-Mock: true

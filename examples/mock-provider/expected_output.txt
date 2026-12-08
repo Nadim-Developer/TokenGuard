@@ -1,0 +1,2 @@
+Tool Call Simulation: {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'call_...', 'type': 'function', 'function': {'name': 'check_cluster', 'arguments': '{"query": "tool: look up cluster status"}'}}]}
+SSE chunks received: 4

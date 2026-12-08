@@ -5,9 +5,14 @@
 <div class="space-y-6">
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Providers</h2>
-        <button onclick="showCreateProviderModal()" class="btn-primary">
-            <i class="fas fa-plus mr-2"></i>Add Provider
-        </button>
+        <div class="flex items-center gap-2">
+            <button id="btn-providers-seed-mock" type="button" class="btn-secondary">
+                <i class="fas fa-flask mr-2"></i>Seed Mock Provider
+            </button>
+            <button onclick="showCreateProviderModal()" class="btn-primary">
+                <i class="fas fa-plus mr-2"></i>Add Provider
+            </button>
+        </div>
     </div>
 
     <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
@@ -99,6 +104,8 @@
                             <option value="anthropic">Anthropic</option>
                             <option value="azure_openai">Azure OpenAI</option>
                             <option value="openrouter">OpenRouter</option>
+                            <option value="ollama">Ollama (Local)</option>
+                            <option value="mock">Mock (Deterministic Local)</option>
                             <option value="custom">Custom</option>
                         </select>
                     </div>
@@ -132,7 +139,17 @@
                 await apiPost('/providers', data);
                 showToast('Provider created', 'success');
                 closeModal(modal);
-                loadProviders();
+                document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider seeded', 'success');
+            loadProviders();
+        } catch (error) {
+            showToast('Failed to seed mock provider: ' + error.message, 'error');
+        }
+    });
+
+    loadProviders();
             } catch (error) {
                 showToast('Failed to create provider: ' + error.message, 'error');
             }
@@ -145,7 +162,17 @@
             showToast('Provider updated', 'success');
         } catch (error) {
             showToast('Failed to update provider', 'error');
+            document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider seeded', 'success');
             loadProviders();
+        } catch (error) {
+            showToast('Failed to seed mock provider: ' + error.message, 'error');
+        }
+    });
+
+    loadProviders();
         }
     }
 
@@ -159,7 +186,17 @@
             } else {
                 showToast('Test failed: ' + (result.error || 'Unknown error'), 'error');
             }
+            document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider seeded', 'success');
             loadProviders();
+        } catch (error) {
+            showToast('Failed to seed mock provider: ' + error.message, 'error');
+        }
+    });
+
+    loadProviders();
         } catch (error) {
             showToast('Test failed: ' + error.message, 'error');
         }
@@ -236,7 +273,17 @@
                     await apiPatch(`/providers/${encodeURIComponent(id)}`, payload);
                     showToast('Provider updated successfully', 'success');
                     closeModal(modal);
-                    loadProviders();
+                    document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider seeded', 'success');
+            loadProviders();
+        } catch (error) {
+            showToast('Failed to seed mock provider: ' + error.message, 'error');
+        }
+    });
+
+    loadProviders();
                 } catch (err) {
                     showToast('Failed to update provider: ' + err.message, 'error');
                 }
@@ -251,11 +298,31 @@
         try {
             await apiDelete(`/providers/${id}`);
             showToast('Provider deleted', 'success');
+            document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider seeded', 'success');
             loadProviders();
+        } catch (error) {
+            showToast('Failed to seed mock provider: ' + error.message, 'error');
+        }
+    });
+
+    loadProviders();
         } catch (error) {
             showToast('Failed to delete provider', 'error');
         }
     }
+
+    document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider seeded', 'success');
+            loadProviders();
+        } catch (error) {
+            showToast('Failed to seed mock provider: ' + error.message, 'error');
+        }
+    });
 
     loadProviders();
 </script>

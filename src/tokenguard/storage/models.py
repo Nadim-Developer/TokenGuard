@@ -45,6 +45,8 @@ class ProviderType(str, enum.Enum):
     ANTHROPIC = "anthropic"
     AZURE_OPENAI = "azure_openai"
     OPENROUTER = "openrouter"
+    OLLAMA = "ollama"
+    MOCK = "mock"
     CUSTOM = "custom"
 
 

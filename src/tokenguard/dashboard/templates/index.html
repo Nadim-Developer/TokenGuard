@@ -3,6 +3,20 @@
 
 {% block content %}
 <div class="space-y-6">
+    <!-- First-run zero-key onboarding card -->
+    <div id="onboarding-banner" class="hidden bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800 rounded-lg p-5">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div>
+                <h2 class="text-base font-semibold text-sky-900 dark:text-sky-200">Zero-Key Quick Start Ready</h2>
+                <p class="text-sm text-sky-800 dark:text-sky-300 mt-1">Send a traced test completion to the built-in <code>tg-mock</code> provider without configuring paid API credentials.</p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+                <button id="btn-seed-mock" type="button" class="btn-secondary text-sm">Ensure Mock Provider</button>
+                <button id="btn-send-mock-test" type="button" class="btn-primary text-sm">Send Mock Request</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Stats cards -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
@@ -139,7 +153,44 @@
         document.getElementById('stat-total-tokens').textContent = formatNumber(summary.total_tokens);
         document.getElementById('stat-total-cost').textContent = formatCurrency(summary.estimated_cost_usd);
         document.getElementById('stat-cache-hit-rate').textContent = (summary.cache_hit_rate * 100).toFixed(1) + '%';
+        const banner = document.getElementById('onboarding-banner');
+        if (banner) {
+            if ((summary.total_requests || 0) === 0) {
+                banner.classList.remove('hidden');
+            } else {
+                banner.classList.add('hidden');
+            }
+        }
     }
+
+    async function sendMockTestRequest() {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            const resp = await fetch('/v1/chat/completions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-session-tag': 'onboarding-demo' },
+                body: JSON.stringify({
+                    model: 'tg-mock',
+                    messages: [{ role: 'user', content: 'Hello from TokenGuard Quick Start!' }],
+                }),
+            });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            showToast('Mock request succeeded and traced', 'success');
+            loadDashboard();
+        } catch (err) {
+            showToast('Mock test failed: ' + err.message, 'error');
+        }
+    }
+
+    document.getElementById('btn-seed-mock')?.addEventListener('click', async () => {
+        try {
+            await apiPost('/onboarding/seed-mock', {});
+            showToast('Local mock provider ready (tg-mock)', 'success');
+        } catch (err) {
+            showToast('Seed failed: ' + err.message, 'error');
+        }
+    });
+    document.getElementById('btn-send-mock-test')?.addEventListener('click', sendMockTestRequest);
 
     function updateCharts(summary, protectionEvents) {
         const series = Array.isArray(summary.time_series) ? summary.time_series : [];

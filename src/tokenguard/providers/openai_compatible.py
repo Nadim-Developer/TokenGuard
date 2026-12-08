@@ -439,15 +439,30 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
 
 
 class CustomOpenAIAdapter(OpenAICompatibleAdapter):
-    """Adapter for custom OpenAI-compatible endpoints (e.g., Ollama, vLLM, LM Studio)."""
+    """Adapter for custom OpenAI-compatible endpoints (e.g., vLLM, LM Studio)."""
 
     @property
     def provider_type(self) -> str:
         return "custom"
 
 
+class OllamaAdapter(OpenAICompatibleAdapter):
+    """Adapter for local Ollama OpenAI-compatible server."""
+
+    @property
+    def provider_type(self) -> str:
+        return "ollama"
+
+    @property
+    def default_base_url(self) -> str:
+        return "http://127.0.0.1:11434/v1"
+
+
+import tokenguard.providers.mock  # noqa: E402, F401
+
 adapter_registry.register("openai", OpenAICompatibleAdapter)
 adapter_registry.register("anthropic", AnthropicAdapter)
 adapter_registry.register("azure_openai", AzureOpenAIAdapter)
 adapter_registry.register("openrouter", OpenRouterAdapter)
+adapter_registry.register("ollama", OllamaAdapter)
 adapter_registry.register("custom", CustomOpenAIAdapter)

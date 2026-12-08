@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import click
 import uvicorn
 
@@ -16,6 +18,114 @@ _HTTP_OK = 200
 @click.version_option(version=__version__, prog_name="tokenguard")
 def cli() -> None:
     """TokenGuard - AI Agent Optimization & Protection Platform."""
+
+
+@cli.command()
+@click.option("--docker", is_flag=True, help="Also generate docker-compose.dev.yml in target directory")
+@click.option("--dir", "target_dir", default=".", type=click.Path(file_okay=False), help="Target project directory")
+@click.option("--force", is_flag=True, help="Overwrite existing manifest/compose files")
+def init(docker: bool, target_dir: str, force: bool) -> None:
+    """One-command TokenGuard project initialization with local DB, mock provider, and manifest."""
+    import asyncio
+
+    from tokenguard.core.onboarding import (
+        ensure_mock_provider_seeded,
+        write_docker_dev_files,
+        write_workspace_manifest,
+    )
+
+    dest = Path(target_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    seed_info = asyncio.run(ensure_mock_provider_seeded())
+    manifest = write_workspace_manifest(dest, force=force)
+    docker_files = write_docker_dev_files(dest, force=force) if docker else []
+    settings = get_settings()
+    if settings.security.require_admin_auth:
+        get_admin_token(settings)
+
+    click.echo(f"Initialized TokenGuard workspace in {dest}")
+    click.echo(
+        f"  Database: {settings.database.url} (provider={seed_info['provider_name']}, "
+        f"models_seeded={seed_info['models_seeded']})"
+    )
+    if manifest:
+        click.echo(f"  Created manifest: {manifest}")
+    for df in docker_files:
+        click.echo(f"  Created Docker dev config: {df}")
+    click.echo("\nNext steps:")
+    click.echo("  1. python -m tokenguard dev")
+    if docker:
+        click.echo("  (or: docker compose -f docker-compose.dev.yml up --build)")
+
+
+@cli.command()
+@click.option("--host", default=None, help="Bind host (default: 127.0.0.1)")
+@click.option("--port", default=None, type=int, help="Bind port (default: 8080)")
+@click.option("--reload", is_flag=True, help="Enable auto-reload for local development")
+@click.option("--no-seed", is_flag=True, help="Skip automatic local-mock provider seeding")
+def dev(host: str | None, port: int | None, reload: bool, no_seed: bool) -> None:
+    """Start TokenGuard local development control plane (DB + Mock Provider + Gateway + Dashboard)."""
+    import asyncio
+
+    from tokenguard.core.onboarding import ensure_mock_provider_seeded
+    from tokenguard.storage.database import init_database
+
+    settings = get_settings()
+    if host:
+        if settings.security.bind_localhost_only and not _is_loopback_host(host):
+            raise click.ClickException(
+                f"Refusing to bind to non-loopback host '{host}' while security.bind_localhost_only=True"
+            )
+        settings.proxy.host = host
+    if port:
+        settings.proxy.port = port
+
+    if no_seed:
+        asyncio.run(init_database())
+    else:
+        asyncio.run(ensure_mock_provider_seeded())
+
+    if settings.security.require_admin_auth:
+        get_admin_token(settings)
+
+    base = f"http://{settings.proxy.host}:{settings.proxy.port}"
+    click.echo("")
+    click.echo(f"TokenGuard Control Plane v{__version__} (local dev mode)")
+    click.echo(f"  Dashboard URL : {base}/dashboard/")
+    click.echo(f"  OpenAI API URL: {base}/v1")
+    click.echo(f"  Health / Ready: {base}/health/ready")
+    if not no_seed:
+        click.echo("  Mock Provider : local-mock (model='tg-mock', no API key required)")
+    click.echo("  Admin Token   : run 'python -m tokenguard admin-token'")
+    click.echo("")
+    click.echo("Try a first traced request (no API key needed):")
+    click.echo(
+        f'  curl -X POST {base}/v1/chat/completions -H "Content-Type: application/json" '
+        '-d \'{"model":"tg-mock","messages":[{"role":"user","content":"Hello TokenGuard!"}]}\''
+    )
+    click.echo("")
+
+    uvicorn.run(
+        "tokenguard.main:app",
+        host=settings.proxy.host,
+        port=settings.proxy.port,
+        reload=reload,
+        workers=1,
+    )
+
+
+@cli.command()
+@click.option("--host", default="127.0.0.1", help="Mock server bind host (default: 127.0.0.1)")
+@click.option("--port", default=8099, type=int, help="Mock server bind port (default: 8099)")
+def mock_server(host: str, port: int) -> None:
+    """Run standalone deterministic OpenAI-compatible mock LLM HTTP server."""
+    settings = get_settings()
+    if settings.security.bind_localhost_only and not _is_loopback_host(host):
+        raise click.ClickException(
+            f"Refusing to bind mock server to non-loopback host '{host}' while security.bind_localhost_only=True"
+        )
+    click.echo(f"Starting standalone TokenGuard Mock Server on http://{host}:{port}/v1 (models: tg-mock)")
+    uvicorn.run("tokenguard.providers.mock:create_mock_server_app", factory=True, host=host, port=port)
 
 
 @cli.command()
@@ -92,9 +202,12 @@ def init_db() -> None:
 
 @cli.command()
 @click.argument("provider_name")
-@click.argument("provider_type", type=click.Choice(["openai", "anthropic", "azure_openai", "openrouter", "custom"]))
+@click.argument(
+    "provider_type",
+    type=click.Choice(["openai", "anthropic", "azure_openai", "openrouter", "ollama", "mock", "custom"]),
+)
 @click.argument("base_url")
-@click.option("--api-key", prompt=True, hide_input=True, help="API key (stored encrypted in SecretVault)")
+@click.option("--api-key", prompt=False, default="", hide_input=True, help="API key (stored encrypted in SecretVault)")
 def add_provider(provider_name: str, provider_type: str, base_url: str, api_key: str) -> None:
     """Add a new provider configuration."""
     import asyncio
@@ -103,7 +216,9 @@ def add_provider(provider_name: str, provider_type: str, base_url: str, api_key:
     from tokenguard.storage.database import get_session
     from tokenguard.storage.models import Provider, ProviderStatus, ProviderType
 
-    clean_url = validate_provider_url(base_url)
+    clean_url = (
+        "mock://local" if provider_type == "mock" and base_url == "mock://local" else validate_provider_url(base_url)
+    )
 
     async def _add() -> None:
         async with get_session() as session:
@@ -199,7 +314,7 @@ def doctor() -> None:
 
         # Check proxy health
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
                 resp = await client.get(f"{base_url}/health")
                 if resp.status_code == _HTTP_OK:
                     click.echo(click.style("✓ Proxy health: OK", fg="green"))
@@ -210,7 +325,7 @@ def doctor() -> None:
 
         # Check dashboard
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
                 resp = await client.get(f"http://{settings.dashboard.host}:{settings.dashboard.port}/")
                 if resp.status_code == _HTTP_OK:
                     click.echo(click.style("✓ Dashboard: OK", fg="green"))

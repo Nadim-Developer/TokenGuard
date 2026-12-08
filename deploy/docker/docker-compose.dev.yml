@@ -1,0 +1,19 @@
+services:
+  tokenguard:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TG_PROXY_HOST: "0.0.0.0"
+      TG_PROXY_PORT: "8080"
+      TG_SECURITY_BIND_LOCALHOST_ONLY: "false"
+      TG_SECURITY_ALLOW_PUBLIC_BIND_OVERRIDE: "true"
+      TG_STORAGE_DATA_DIR: "/app/data"
+    volumes:
+      - tokenguard_dev_data:/app/data
+    command: ["python", "-m", "tokenguard", "dev", "--host", "0.0.0.0", "--port", "8080"]
+
+volumes:
+  tokenguard_dev_data:

@@ -36,6 +36,7 @@ from tokenguard.config.settings import _is_loopback_host, get_settings
 from tokenguard.core.alerts import ScopeType, alert_manager
 from tokenguard.core.logging import get_logger
 from tokenguard.core.oidc import OIDCError, oidc_client
+from tokenguard.core.onboarding import ensure_mock_provider_seeded
 from tokenguard.core.rbac import RoleType, create_rbac_token, delete_rbac_token, list_rbac_tokens, verify_rbac_token
 from tokenguard.core.security import (
     SecretVaultError,
@@ -57,6 +58,7 @@ from tokenguard.core.security import (
 from tokenguard.hitl.manager import HITLConflictError, HITLExpiredError, HITLOwnershipError, hitl_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import adapter_registry
+from tokenguard.providers.mock import mock_engine
 from tokenguard.providers.openai_compatible import CustomOpenAIAdapter  # noqa: F401
 from tokenguard.providers.plugin import plugin_manager
 from tokenguard.storage.database import backup_database, get_db
@@ -395,6 +397,13 @@ def _provider_to_response(p: Provider) -> ProviderResponse:
     )
 
 
+def _validate_url_for_provider(provider_type: ProviderType, base_url: str) -> str:
+    """Validate provider URL fail-closed while allowing sentinel 'mock://local' strictly for mock providers."""
+    if provider_type == ProviderType.MOCK and base_url.strip() in ("", "mock://local"):
+        return "mock://local"
+    return validate_provider_url(base_url)
+
+
 # --- Provider endpoints ---
 @admin_router.get("/providers", response_model=list[ProviderResponse])
 async def list_providers(
@@ -417,7 +426,7 @@ async def create_provider(
 ) -> ProviderResponse:
     """Create a new provider with validated URL and encrypted API key storage."""
     try:
-        clean_url = validate_provider_url(data.base_url)
+        clean_url = _validate_url_for_provider(data.type, data.base_url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -478,7 +487,7 @@ async def update_provider(
     api_key = update_data.pop("api_key", None)
     if "base_url" in update_data and update_data["base_url"] is not None:
         try:
-            update_data["base_url"] = validate_provider_url(update_data["base_url"])
+            update_data["base_url"] = _validate_url_for_provider(provider.type, update_data["base_url"])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if "max_retries" in update_data and update_data["max_retries"] is not None:
@@ -1606,6 +1615,40 @@ async def api_rollback_policy(version_id: str, session: AsyncSession = Depends(g
 @admin_router.get("/plugins")
 async def api_list_plugins() -> list[dict[str, str]]:
     return plugin_manager.list_plugins()
+
+
+class MockConfigUpdateRequest(BaseModel):
+    default_response: str | None = Field(None, max_length=20000)
+    rules: list[dict[str, Any]] | None = None
+    latency_ms: int | None = Field(None, ge=0, le=5000)
+
+
+@admin_router.get("/mock/config")
+async def api_get_mock_config() -> dict[str, Any]:
+    """Return active deterministic mock engine configuration."""
+    return mock_engine.get_config()
+
+
+@admin_router.put("/mock/config", dependencies=_OP_DEP)
+async def api_update_mock_config(data: MockConfigUpdateRequest) -> dict[str, Any]:
+    """Update deterministic mock response/rules without altering external credentials."""
+    return mock_engine.configure(
+        default_response=data.default_response,
+        rules=data.rules,
+        latency_ms=data.latency_ms,
+    )
+
+
+@admin_router.post("/mock/reset", dependencies=_OP_DEP)
+async def api_reset_mock_config() -> dict[str, Any]:
+    """Reset runtime mock response overrides to deterministic defaults."""
+    return mock_engine.reset()
+
+
+@admin_router.post("/onboarding/seed-mock", dependencies=_OP_DEP)
+async def api_seed_mock_provider() -> dict[str, Any]:
+    """Idempotently seed local-mock provider and starter models."""
+    return await ensure_mock_provider_seeded()
 
 
 router.include_router(admin_router)
