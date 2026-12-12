@@ -70,50 +70,75 @@ async function loadTraces() {
 }
 
 async function viewTraceDetail(id) {
-    const tr = await apiGet(`/traces/${encodeURIComponent(id)}`);
-    const spansHtml = (tr.spans || []).map(s => `
-        <div class="border-l-2 border-primary-500 pl-3 py-1 text-sm">
-            <div class="font-medium text-gray-900 dark:text-white">${escapeHtml(s.span_type)} :: ${escapeHtml(s.name)} (${escapeHtml(s.duration_ms)}ms)</div>
-            <div class="text-xs text-gray-500 font-mono">${escapeHtml(JSON.stringify(s.attributes || {}))}</div>
-        </div>
-    `).join('');
-    showModal(`
-        <div class="p-6 space-y-4">
-            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Trace Timeline: ${escapeHtml(tr.correlation_id)}</h3>
-            <div class="space-y-2">${spansHtml || '<p class="text-sm text-gray-500">No spans recorded.</p>'}</div>
-            <div>
-                <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Redacted Request Payload</h4>
-                <pre class="bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-x-auto">${escapeHtml(JSON.stringify(tr.redacted_request, null, 2))}</pre>
+    try {
+        const [tr, scores] = await Promise.all([
+            apiGet(`/traces/${encodeURIComponent(id)}`),
+            apiGet(`/traces/${encodeURIComponent(id)}/scores`).catch(() => []),
+        ]);
+        const spansHtml = (tr.spans || []).map(s => `
+            <div class="border-l-2 border-primary-500 pl-3 py-1 text-sm">
+                <div class="font-medium text-gray-900 dark:text-white">${escapeHtml(s.span_type)} :: ${escapeHtml(s.name)} (${escapeHtml(s.duration_ms)}ms)</div>
+                <div class="text-xs text-gray-500 font-mono">${escapeHtml(JSON.stringify(s.attributes || {}))}</div>
             </div>
-            <div>
-                <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Redacted Response Payload</h4>
-                <pre class="bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-x-auto">${escapeHtml(JSON.stringify(tr.redacted_response, null, 2))}</pre>
-            </div>
-            <div>
-                <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Feedback &amp; Golden Dataset</h4>
-                <div class="flex flex-wrap gap-2">
-                    <button type="button" id="btn-score-good" class="btn-secondary text-xs">Score +1 (Good)</button>
-                    <button type="button" id="btn-score-bad" class="btn-secondary text-xs">Score 0 (Needs Fix)</button>
-                    <button type="button" id="btn-save-dataset" class="btn-primary text-xs">Save to Dataset</button>
+        `).join('');
+        const scoresHtml = (scores || []).length
+            ? scores.map(sc => `<span class="inline-flex items-center px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 text-xs font-mono">${escapeHtml(sc.name)}=${escapeHtml(sc.value)}${sc.label ? ' (' + escapeHtml(sc.label) + ')' : ''}</span>`).join(' ')
+            : '<span class="text-xs text-gray-400">No feedback scores yet.</span>';
+        showModal(`
+            <div class="p-6 space-y-4">
+                <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Trace Timeline: ${escapeHtml(tr.correlation_id)}</h3>
+                <div class="space-y-2">${spansHtml || '<p class="text-sm text-gray-500">No spans recorded.</p>'}</div>
+                <div>
+                    <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Redacted Request Payload</h4>
+                    <pre class="bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-x-auto">${escapeHtml(JSON.stringify(tr.redacted_request, null, 2))}</pre>
                 </div>
+                <div>
+                    <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Redacted Response Payload</h4>
+                    <pre class="bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-x-auto">${escapeHtml(JSON.stringify(tr.redacted_response, null, 2))}</pre>
+                </div>
+                <div>
+                    <h4 class="text-xs font-semibold uppercase text-gray-500 mb-1">Feedback &amp; Golden Dataset</h4>
+                    <div class="mb-2 flex flex-wrap gap-1">${scoresHtml}</div>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" id="btn-score-good" class="btn-secondary text-xs">Score +1 (Good)</button>
+                        <button type="button" id="btn-score-bad" class="btn-secondary text-xs">Score 0 (Needs Fix)</button>
+                        <button type="button" id="btn-save-dataset" class="btn-primary text-xs">Save to Dataset</button>
+                    </div>
+                </div>
+                <div class="text-right"><button type="button" data-close-modal="true" class="btn-secondary text-sm">Close</button></div>
             </div>
-            <div class="text-right"><button type="button" data-close-modal="true" class="btn-secondary text-sm">Close</button></div>
-        </div>
-    `);
-    document.getElementById('btn-score-good')?.addEventListener('click', async () => {
-        await apiPost(`/traces/${encodeURIComponent(id)}/scores`, { name: 'quality', value: 1.0, label: 'good' });
-        showToast('Saved +1 feedback score', 'success');
-    });
-    document.getElementById('btn-score-bad')?.addEventListener('click', async () => {
-        await apiPost(`/traces/${encodeURIComponent(id)}/scores`, { name: 'quality', value: 0.0, label: 'bad' });
-        showToast('Saved 0 feedback score', 'warning');
-    });
-    document.getElementById('btn-save-dataset')?.addEventListener('click', async () => {
-        const dsName = prompt('Dataset name:', 'golden-default');
-        if (!dsName) return;
-        const added = await apiPost(`/traces/${encodeURIComponent(id)}/dataset`, { dataset_name: dsName });
-        showToast(`Added to dataset "${added.dataset_name}"`, 'success');
-    });
+        `);
+        document.getElementById('btn-score-good')?.addEventListener('click', async () => {
+            try {
+                await apiPost(`/traces/${encodeURIComponent(id)}/scores`, { name: 'quality', value: 1.0, label: 'good' });
+                showToast('Saved +1 feedback score', 'success');
+                viewTraceDetail(id);
+            } catch (err) {
+                showToast('Failed to save score: ' + err.message, 'error');
+            }
+        });
+        document.getElementById('btn-score-bad')?.addEventListener('click', async () => {
+            try {
+                await apiPost(`/traces/${encodeURIComponent(id)}/scores`, { name: 'quality', value: 0.0, label: 'bad' });
+                showToast('Saved 0 feedback score', 'warning');
+                viewTraceDetail(id);
+            } catch (err) {
+                showToast('Failed to save score: ' + err.message, 'error');
+            }
+        });
+        document.getElementById('btn-save-dataset')?.addEventListener('click', async () => {
+            const dsName = prompt('Dataset name:', 'golden-default');
+            if (!dsName) return;
+            try {
+                const added = await apiPost(`/traces/${encodeURIComponent(id)}/dataset`, { dataset_name: dsName });
+                showToast(`Added to dataset "${added.dataset_name}"`, 'success');
+            } catch (err) {
+                showToast('Failed to add to dataset: ' + err.message, 'error');
+            }
+        });
+    } catch (err) {
+        showToast('Failed to load trace details: ' + err.message, 'error');
+    }
 }
 
 async function replayTrace(id) {

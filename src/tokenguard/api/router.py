@@ -42,6 +42,7 @@ from tokenguard.core.projects import export_project_bundle, import_project_bundl
 from tokenguard.core.prompts import prompt_manager
 from tokenguard.core.rbac import RoleType, create_rbac_token, delete_rbac_token, list_rbac_tokens, verify_rbac_token
 from tokenguard.core.security import (
+    Principal,
     SecretVaultError,
     create_session_cookie,
     extract_session_principal,
@@ -105,6 +106,73 @@ router = APIRouter()
 admin_router = APIRouter(dependencies=[Depends(require_role("viewer"))])
 _OP_DEP = [Depends(require_role("operator"))]
 _ADMIN_DEP = [Depends(require_role("admin"))]
+
+_DYNAMIC_SETTINGS_HELP: dict[str, str] = {
+    "pass_through_mode": "proxy.pass_through_mode",
+    "request_timeout_seconds": "proxy.request_timeout_seconds",
+    "max_request_body_log_chars": "security.max_request_body_log_chars",
+    "max_cache_size_mb": "storage.max_cache_size_mb",
+    "default_cache_ttl_seconds": "storage.default_cache_ttl_seconds",
+}
+
+_RESTART_REQUIRED_SETTINGS = frozenset(
+    {
+        "proxy_host",
+        "proxy_port",
+        "dashboard_host",
+        "dashboard_port",
+        "bind_localhost_only",
+        "max_request_size_mb",
+        "data_dir",
+        "retention_days",
+    }
+)
+
+
+_MAX_TIMEOUT_SECONDS = 3600
+_MAX_LOG_CHARS = 100_000
+_MAX_CACHE_SIZE_MB = 100_000
+_MAX_CACHE_TTL_SECONDS = 31_536_000
+
+
+def _scoped_tenant(principal: Principal) -> str | None:
+    """Return non-default tenant scope for tenant-isolated queries, else None for default admin."""
+    return principal.tenant_id if principal.tenant_id != "default" else None
+
+
+def _apply_dynamic_setting(key: str, raw_val: str) -> tuple[bool, bool]:
+    """Apply safe live runtime settings in-memory; return (runtime_applied, restart_required)."""
+    settings = get_settings()
+    if key == "pass_through_mode":
+        settings.proxy.pass_through_mode = raw_val.strip().lower() in ("true", "1", "yes")
+        return True, False
+    if key == "request_timeout_seconds":
+        parsed = int(raw_val)
+        if parsed < 1 or parsed > _MAX_TIMEOUT_SECONDS:
+            raise HTTPException(status_code=422, detail="request_timeout_seconds must be between 1 and 3600")
+        settings.proxy.request_timeout_seconds = parsed
+        return True, False
+    if key == "max_request_body_log_chars":
+        parsed = int(raw_val)
+        if parsed < 0 or parsed > _MAX_LOG_CHARS:
+            raise HTTPException(status_code=422, detail="max_request_body_log_chars must be between 0 and 100000")
+        settings.security.max_request_body_log_chars = parsed
+        return True, False
+    if key == "max_cache_size_mb":
+        parsed = int(raw_val)
+        if parsed < 1 or parsed > _MAX_CACHE_SIZE_MB:
+            raise HTTPException(status_code=422, detail="max_cache_size_mb must be between 1 and 100000")
+        settings.storage.max_cache_size_mb = parsed
+        return True, False
+    if key == "default_cache_ttl_seconds":
+        parsed = int(raw_val)
+        if parsed < 1 or parsed > _MAX_CACHE_TTL_SECONDS:
+            raise HTTPException(status_code=422, detail="default_cache_ttl_seconds must be between 1 and 31536000")
+        settings.storage.default_cache_ttl_seconds = parsed
+        return True, False
+    if key in _RESTART_REQUIRED_SETTINGS:
+        return False, True
+    return False, True
 
 
 # --- Auth models & endpoints ---
@@ -849,7 +917,10 @@ async def list_requests(
     session: AsyncSession = Depends(get_db),
 ) -> list[RequestRecordResponse]:
     principal = get_current_principal(request)
+    scoped_tenant = _scoped_tenant(principal)
     query = select(RequestRecord).order_by(desc(RequestRecord.started_at))
+    if scoped_tenant:
+        query = query.where(RequestRecord.tenant_id == scoped_tenant)
     if correlation_id:
         query = query.where(RequestRecord.correlation_id == correlation_id)
     if status:
@@ -880,8 +951,6 @@ async def list_requests(
     query = query.limit(limit).offset(offset)
     result = await session.execute(query)
     rows = list(result.scalars().all())
-    if principal.tenant_id != "default":
-        rows = [r for r in rows if (r.request_metadata or {}).get("tenant_id", "default") == principal.tenant_id]
     return [
         RequestRecordResponse(
             id=r.id,
@@ -915,19 +984,24 @@ async def list_requests(
 
 @admin_router.get("/analytics/summary")
 async def get_analytics_summary(
+    request: Request,
     hours: int = Query(24, ge=1, le=168),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
     since = datetime.now(UTC) - timedelta(hours=hours)
+    req_filters: list[Any] = [RequestRecord.started_at >= since]
+    pe_filters: list[Any] = [ProtectionEvent.created_at >= since]
+    if scoped_tenant:
+        req_filters.append(RequestRecord.tenant_id == scoped_tenant)
+        pe_filters.append(ProtectionEvent.tenant_id == scoped_tenant)
 
-    total_requests = (
-        await session.execute(select(func.count(RequestRecord.id)).where(RequestRecord.started_at >= since))
-    ).scalar() or 0
+    total_requests = (await session.execute(select(func.count(RequestRecord.id)).where(*req_filters))).scalar() or 0
 
     completed_requests = (
         await session.execute(
             select(func.count(RequestRecord.id)).where(
-                RequestRecord.started_at >= since,
+                *req_filters,
                 RequestRecord.status.in_([RequestStatus.COMPLETED, RequestStatus.CACHED]),
             )
         )
@@ -938,28 +1012,24 @@ async def get_analytics_summary(
             func.sum(RequestRecord.prompt_tokens),
             func.sum(RequestRecord.completion_tokens),
             func.sum(RequestRecord.total_tokens),
-        ).where(RequestRecord.started_at >= since)
+        ).where(*req_filters)
     )
     prompt_tokens, completion_tokens, total_tokens = token_result.first() or (0, 0, 0)
 
     total_cost = (
-        await session.execute(
-            select(func.sum(RequestRecord.estimated_cost_usd)).where(RequestRecord.started_at >= since)
-        )
+        await session.execute(select(func.sum(RequestRecord.estimated_cost_usd)).where(*req_filters))
     ).scalar() or 0
 
     cache_hits = (
         await session.execute(
             select(func.count(RequestRecord.id)).where(
-                RequestRecord.started_at >= since,
+                *req_filters,
                 RequestRecord.cache_status == CacheStatus.HIT,
             )
         )
     ).scalar() or 0
 
-    protection_events = (
-        await session.execute(select(func.count(ProtectionEvent.id)).where(ProtectionEvent.created_at >= since))
-    ).scalar() or 0
+    protection_events = (await session.execute(select(func.count(ProtectionEvent.id)).where(*pe_filters))).scalar() or 0
 
     provider_result = await session.execute(
         select(
@@ -969,7 +1039,7 @@ async def get_analytics_summary(
             func.sum(RequestRecord.estimated_cost_usd).label("total_cost"),
         )
         .join(RequestRecord, RequestRecord.selected_provider_id == Provider.id, isouter=True)
-        .where(RequestRecord.started_at >= since)
+        .where(*req_filters)
         .group_by(Provider.name)
     )
     by_provider = [
@@ -989,7 +1059,7 @@ async def get_analytics_summary(
             func.sum(RequestRecord.total_tokens).label("total_tokens"),
             func.sum(RequestRecord.estimated_cost_usd).label("total_cost"),
         )
-        .where(RequestRecord.started_at >= since, RequestRecord.selected_model.isnot(None))
+        .where(*req_filters, RequestRecord.selected_model.isnot(None))
         .group_by(RequestRecord.selected_model)
     )
     by_model = [
@@ -1003,14 +1073,12 @@ async def get_analytics_summary(
     ]
 
     status_rows = await session.execute(
-        select(RequestRecord.status, func.count(RequestRecord.id))
-        .where(RequestRecord.started_at >= since)
-        .group_by(RequestRecord.status)
+        select(RequestRecord.status, func.count(RequestRecord.id)).where(*req_filters).group_by(RequestRecord.status)
     )
     status_counts = {(st.value if hasattr(st, "value") else str(st)): cnt for st, cnt in status_rows}
 
     hourly_rows = await session.execute(
-        select(RequestRecord.started_at).where(RequestRecord.started_at >= since).order_by(RequestRecord.started_at)
+        select(RequestRecord.started_at).where(*req_filters).order_by(RequestRecord.started_at)
     )
     hourly_buckets: dict[str, int] = {}
     for (ts,) in hourly_rows:
@@ -1039,11 +1107,12 @@ async def get_analytics_summary(
 
 @admin_router.get("/analytics/anomalies")
 async def get_analytics_anomalies(
+    request: Request,
     hours: int = Query(24, ge=1, le=168),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Advisory heuristic anomaly findings over recent traffic."""
-    return await detect_anomalies(session, hours=hours)
+    return await detect_anomalies(session, hours=hours, tenant_id=_scoped_tenant(get_current_principal(request)))
 
 
 # --- Protection & HITL endpoints ---
@@ -1101,13 +1170,17 @@ async def delete_protection_rule(rule_id: str, session: AsyncSession = Depends(g
 
 @admin_router.get("/protection/events")
 async def list_protection_events(
+    request: Request,
     hours: int = Query(24, ge=1, le=720),
     limit: int = Query(100, ge=1, le=500),
     resolved: bool | None = Query(None),
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
     since = datetime.now(UTC) - timedelta(hours=hours)
     query = select(ProtectionEvent).where(ProtectionEvent.created_at >= since)
+    if scoped_tenant:
+        query = query.where(ProtectionEvent.tenant_id == scoped_tenant)
     if resolved is not None:
         query = query.where(ProtectionEvent.resolved == resolved)
     query = query.order_by(desc(ProtectionEvent.created_at)).limit(limit)
@@ -1118,6 +1191,7 @@ async def list_protection_events(
             "request_id": e.request_id,
             "session_tag": e.session_tag,
             "agent_tag": e.agent_tag,
+            "tenant_id": e.tenant_id,
             "signal_type": e.signal_type,
             "threshold_value": float(e.threshold_value),
             "actual_value": float(e.actual_value),
@@ -1134,10 +1208,12 @@ async def list_protection_events(
 
 @admin_router.get("/protection/pending")
 async def list_pending_hitl(
+    request: Request,
     limit: int = Query(50, ge=1, le=200),
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    pending = await hitl_manager.list_pending(session, limit=limit)
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
+    pending = await hitl_manager.list_pending(session, limit=limit, tenant_id=scoped_tenant)
     await session.commit()
     return [
         {
@@ -1145,6 +1221,7 @@ async def list_pending_hitl(
             "request_id": e.request_id,
             "session_tag": e.session_tag,
             "agent_tag": e.agent_tag,
+            "tenant_id": e.tenant_id,
             "signal_type": e.signal_type,
             "action": e.action.value,
             "reason": e.reason,
@@ -1158,8 +1235,14 @@ async def list_pending_hitl(
 async def resolve_protection_event(
     event_id: str,
     data: HITLEventResolveRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    principal = get_current_principal(request)
+    scoped_tenant = _scoped_tenant(principal)
+    existing = await session.get(ProtectionEvent, event_id)
+    if existing and scoped_tenant and existing.tenant_id != scoped_tenant:
+        raise HTTPException(status_code=403, detail="Cross-tenant protection event resolution forbidden")
     try:
         resolved = await hitl_manager.resolve_event(
             session,
@@ -1187,7 +1270,9 @@ async def resolve_protection_event(
         resource_id=event_id,
         action=data.decision,
         outcome="allowed" if data.decision == "approved" else "denied",
-        actor_subject=data.resolved_by or "operator",
+        actor_subject=principal.subject or data.resolved_by or "operator",
+        actor_role=principal.role,
+        tenant_id=existing.tenant_id if existing else principal.tenant_id,
         details={"session_tag": resolved.get("session_tag")},
     )
     await session.commit()
@@ -1278,12 +1363,45 @@ async def get_cache_stats(session: AsyncSession = Depends(get_db)) -> dict[str, 
 @admin_router.get("/cache/entries")
 async def list_cache_entries(
     limit: int = Query(100, ge=1, le=500),
-    scope: str | None = Query(None),
+    scope: str | None = Query(None, max_length=120),
+    search: str | None = Query(None, max_length=64),
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     query = select(CacheEntry).where(CacheEntry.invalidated_at.is_(None))
     if scope:
-        query = query.where(CacheEntry.scope == scope)
+        s_clean = scope.strip().lower()
+        if s_clean == "global":
+            query = query.where(
+                or_(
+                    CacheEntry.scope == "global",
+                    CacheEntry.scope.ilike("%sess:-%"),
+                    CacheEntry.scope.ilike("%sess:none%"),
+                )
+            )
+        elif s_clean == "session":
+            query = query.where(
+                or_(
+                    CacheEntry.scope == "session",
+                    CacheEntry.scope.ilike("session:%"),
+                    (
+                        CacheEntry.scope.ilike("%sess:%")
+                        & ~CacheEntry.scope.ilike("%sess:-%")
+                        & ~CacheEntry.scope.ilike("%sess:none%")
+                    ),
+                )
+            )
+        elif s_clean == "user":
+            query = query.where(
+                or_(
+                    CacheEntry.scope == "user",
+                    CacheEntry.scope.ilike("user:%"),
+                    CacheEntry.scope.ilike("%auth:%"),
+                )
+            )
+        else:
+            query = query.where(CacheEntry.scope == scope.strip())
+    if search and search.strip():
+        query = query.where(CacheEntry.key_hash.ilike(f"%{search.strip()}%"))
     query = query.order_by(desc(CacheEntry.created_at)).limit(limit)
     res = await session.execute(query)
     return [
@@ -1478,6 +1596,11 @@ async def set_setting(
             detail=f"Cannot set {key} to non-loopback address '{val}' while bind_localhost_only is enabled",
         )
 
+    try:
+        runtime_applied, restart_required = _apply_dynamic_setting(key, val)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid value for '{key}': {exc}") from exc
+
     stored_val = val
     if secret_flag:
         ref = f"setting:{key}"
@@ -1501,6 +1624,8 @@ async def set_setting(
         "value": "***REDACTED***" if secret_flag else val,
         "type": vtype,
         "is_secret": secret_flag,
+        "runtime_applied": runtime_applied,
+        "restart_required": restart_required,
     }
 
 
@@ -1592,17 +1717,27 @@ class PolicyDocumentRequest(BaseModel):
 
 @admin_router.get("/rbac/tokens", dependencies=_ADMIN_DEP)
 async def api_list_rbac_tokens() -> list[dict[str, Any]]:
-    return list_rbac_tokens(get_settings())
+    try:
+        return list_rbac_tokens(get_settings())
+    except SecretVaultError as exc:
+        raise HTTPException(status_code=500, detail=f"RBAC token store failure: {exc}") from exc
 
 
 @admin_router.post("/rbac/tokens", status_code=201, dependencies=_ADMIN_DEP)
 async def api_create_rbac_token(data: RBACTokenCreateRequest) -> dict[str, Any]:
-    return create_rbac_token(data.subject, data.role, data.tenant_id, get_settings())
+    try:
+        return create_rbac_token(data.subject, data.role, data.tenant_id, get_settings())
+    except SecretVaultError as exc:
+        raise HTTPException(status_code=500, detail=f"RBAC token store failure: {exc}") from exc
 
 
 @admin_router.delete("/rbac/tokens/{token_id}", status_code=204, dependencies=_ADMIN_DEP)
 async def api_delete_rbac_token(token_id: str) -> None:
-    if not delete_rbac_token(token_id, get_settings()):
+    try:
+        deleted = delete_rbac_token(token_id, get_settings())
+    except SecretVaultError as exc:
+        raise HTTPException(status_code=500, detail=f"RBAC token store failure: {exc}") from exc
+    if not deleted:
         raise HTTPException(status_code=404, detail="RBAC token not found")
 
 
@@ -1739,6 +1874,7 @@ class EvalRunRequest(BaseModel):
 
 @admin_router.get("/traces")
 async def api_list_traces(
+    request: Request,
     limit: int = Query(50, ge=1, le=200),
     session_tag: str | None = Query(None),
     agent_tag: str | None = Query(None),
@@ -1746,7 +1882,10 @@ async def api_list_traces(
     status: str | None = Query(None),
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    query = select(TraceRecord).order_by(desc(TraceRecord.created_at)).limit(limit)
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
+    query = select(TraceRecord)
+    if scoped_tenant:
+        query = query.where(TraceRecord.tenant_id == scoped_tenant)
     if session_tag:
         query = query.where(TraceRecord.session_tag == session_tag)
     if agent_tag:
@@ -1755,19 +1894,21 @@ async def api_list_traces(
         query = query.where(or_(TraceRecord.requested_model == model, TraceRecord.selected_model == model))
     if status:
         query = query.where(TraceRecord.status == status)
+    query = query.order_by(desc(TraceRecord.created_at)).limit(limit)
     res = await session.execute(query)
     return [serialize_trace(t, include_spans=False) for t in res.scalars().all()]
 
 
 @admin_router.get("/traces/{trace_id}")
-async def api_get_trace(trace_id: str, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def api_get_trace(trace_id: str, request: Request, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     from sqlalchemy.orm import selectinload
 
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
     res = await session.execute(
         select(TraceRecord).where(TraceRecord.id == trace_id).options(selectinload(TraceRecord.spans))
     )
     trace = res.scalar_one_or_none()
-    if not trace:
+    if not trace or (scoped_tenant and trace.tenant_id != scoped_tenant):
         raise HTTPException(status_code=404, detail="Trace not found")
     return serialize_trace(trace, include_spans=True)
 
@@ -1775,16 +1916,19 @@ async def api_get_trace(trace_id: str, session: AsyncSession = Depends(get_db)) 
 @admin_router.post("/traces/{trace_id}/replay", dependencies=_OP_DEP)
 async def api_replay_trace(
     trace_id: str,
+    request: Request,
     data: TraceReplayRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     req = data or TraceReplayRequest(target_model="tg-mock")
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
     try:
         return await replay_trace_deterministic(
             session,
             trace_id,
             override_body=req.override_body,
             target_model=req.target_model,
+            tenant_id=scoped_tenant,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1887,12 +2031,17 @@ async def api_update_tool_policy(
 
 @admin_router.get("/audit-events")
 async def api_list_audit_events(
+    request: Request,
     event_type: str | None = Query(None),
     tenant_id: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
     session: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    return await list_audit_events(session, event_type=event_type, tenant_id=tenant_id, limit=limit)
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
+    if scoped_tenant and tenant_id and tenant_id != scoped_tenant:
+        raise HTTPException(status_code=403, detail="Cross-tenant audit query forbidden")
+    effective_tenant = scoped_tenant or tenant_id
+    return await list_audit_events(session, event_type=event_type, tenant_id=effective_tenant, limit=limit)
 
 
 # --- Phase 4: MCP Registry, Discovery, Governed Execution & Project Import/Export ---
@@ -1983,6 +2132,7 @@ async def api_call_mcp_tool(
             arguments=data.arguments,
             actor_subject=principal.subject,
             session_tag=data.session_tag,
+            tenant_id=principal.tenant_id,
             hitl_wait_seconds=data.hitl_wait_seconds,
         )
     except ValueError as exc:
@@ -2068,8 +2218,9 @@ class DatasetRunRequest(BaseModel):
 
 
 @admin_router.get("/virtual-keys")
-async def api_list_virtual_keys(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
-    return await virtual_key_manager.list_keys(session)
+async def api_list_virtual_keys(request: Request, session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
+    return await virtual_key_manager.list_keys(session, tenant_id=scoped_tenant)
 
 
 @admin_router.post("/virtual-keys", status_code=201, dependencies=_ADMIN_DEP)
@@ -2079,10 +2230,14 @@ async def api_create_virtual_key(
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     principal = get_current_principal(request)
+    scoped_tenant = _scoped_tenant(principal)
+    if scoped_tenant and data.tenant_id not in ("default", scoped_tenant):
+        raise HTTPException(status_code=403, detail="Cannot create virtual key for another tenant")
+    effective_tenant = scoped_tenant or data.tenant_id
     created = await virtual_key_manager.create_key(
         session,
         name=data.name,
-        tenant_id=data.tenant_id,
+        tenant_id=effective_tenant,
         allowed_models=data.allowed_models,
         max_budget_usd=data.max_budget_usd,
         budget_fallback_model=data.budget_fallback_model,
@@ -2099,7 +2254,7 @@ async def api_create_virtual_key(
         outcome="created",
         actor_subject=principal.subject,
         actor_role=principal.role,
-        tenant_id=data.tenant_id,
+        tenant_id=effective_tenant,
         details={"name": data.name, "key_prefix": created["key_prefix"]},
     )
     await session.commit()
@@ -2112,10 +2267,13 @@ async def api_revoke_virtual_key(
     request: Request,
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    ok = await virtual_key_manager.revoke_key(session, key_id)
+    principal = get_current_principal(request)
+    try:
+        ok = await virtual_key_manager.revoke_key(session, key_id, tenant_id=_scoped_tenant(principal))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="Virtual key not found")
-    principal = get_current_principal(request)
     await record_audit_event(
         session,
         event_type="virtual_key",
@@ -2125,6 +2283,7 @@ async def api_revoke_virtual_key(
         outcome="revoked",
         actor_subject=principal.subject,
         actor_role=principal.role,
+        tenant_id=principal.tenant_id,
     )
     await session.commit()
     return {"id": key_id, "revoked": True}
@@ -2133,9 +2292,14 @@ async def api_revoke_virtual_key(
 @admin_router.delete("/virtual-keys/{key_id}", status_code=204, dependencies=_ADMIN_DEP)
 async def api_delete_virtual_key(
     key_id: str,
+    request: Request,
     session: AsyncSession = Depends(get_db),
 ) -> None:
-    ok = await virtual_key_manager.delete_key(session, key_id)
+    principal = get_current_principal(request)
+    try:
+        ok = await virtual_key_manager.delete_key(session, key_id, tenant_id=_scoped_tenant(principal))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="Virtual key not found")
     await session.commit()
@@ -2191,8 +2355,16 @@ async def api_render_prompt(
 
 
 @admin_router.get("/traces/{trace_id}/scores")
-async def api_list_trace_scores(trace_id: str, session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
-    return await list_trace_scores(session, trace_id)
+async def api_list_trace_scores(
+    trace_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    scoped_tenant = _scoped_tenant(get_current_principal(request))
+    try:
+        return await list_trace_scores(session, trace_id, tenant_id=scoped_tenant)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @admin_router.post("/traces/{trace_id}/scores", status_code=201, dependencies=_OP_DEP)
@@ -2212,6 +2384,7 @@ async def api_add_trace_score(
             label=data.label,
             comment=data.comment,
             source=principal.subject,
+            tenant_id=_scoped_tenant(principal),
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -2220,17 +2393,24 @@ async def api_add_trace_score(
 
 
 @admin_router.get("/datasets")
-async def api_list_datasets(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
-    return await list_datasets(session)
+async def api_list_datasets(request: Request, session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await list_datasets(session, tenant_id=_scoped_tenant(get_current_principal(request)))
 
 
 @admin_router.post("/datasets", status_code=201, dependencies=_OP_DEP)
 async def api_create_dataset(
     data: DatasetCreateRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    principal = get_current_principal(request)
     try:
-        ds = await create_dataset(session, name=data.name, description=data.description)
+        ds = await create_dataset(
+            session,
+            name=data.name,
+            description=data.description,
+            tenant_id=principal.tenant_id,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
@@ -2241,14 +2421,17 @@ async def api_create_dataset(
 async def api_add_trace_to_dataset(
     trace_id: str,
     data: TraceToDatasetRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    principal = get_current_principal(request)
     try:
         added = await add_trace_to_dataset(
             session,
             trace_id=trace_id,
             dataset_name=data.dataset_name,
             assertions=data.assertions,
+            tenant_id=principal.tenant_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -2259,12 +2442,18 @@ async def api_add_trace_to_dataset(
 @admin_router.post("/datasets/{dataset_id}/run", dependencies=_OP_DEP)
 async def api_run_dataset_eval(
     dataset_id: str,
+    request: Request,
     data: DatasetRunRequest | None = Body(default=None),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     req = data or DatasetRunRequest(target_model="tg-mock")
     try:
-        res = await run_dataset_evaluation(session, dataset_id=dataset_id, target_model=req.target_model)
+        res = await run_dataset_evaluation(
+            session,
+            dataset_id=dataset_id,
+            target_model=req.target_model,
+            tenant_id=_scoped_tenant(get_current_principal(request)),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await session.commit()

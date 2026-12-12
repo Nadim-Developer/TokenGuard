@@ -13,6 +13,7 @@ from tokenguard.providers.base import (
     ProviderAdapter,
     ProviderRequest,
     ProviderResponse,
+    UnsupportedProviderTransformError,
     UpstreamInvalidResponseError,
     adapter_registry,
 )
@@ -191,6 +192,38 @@ class AnthropicAdapter(ProviderAdapter):
                 body["messages"] = converted
                 if system_text and "system" not in body:
                     body["system"] = system_text
+            if "n" in body:
+                n_val = body.pop("n")
+                if isinstance(n_val, int) and n_val > 1:
+                    raise UnsupportedProviderTransformError("Anthropic adapter does not support n > 1 completions")
+            if "response_format" in body:
+                rf = body.pop("response_format")
+                if rf is not None:
+                    rf_type = rf.get("type") if isinstance(rf, dict) else str(rf)
+                    if rf_type != "text":
+                        raise UnsupportedProviderTransformError(
+                            f"Anthropic adapter does not support response_format '{rf_type}'"
+                        )
+            if "tools" in body and body["tools"] is not None:
+                body["tools"] = self._convert_tools(body["tools"])
+            if "tool_choice" in body:
+                tc_val = body.pop("tool_choice")
+                if tc_val is not None:
+                    converted_tc, drop_tools = self._convert_tool_choice(tc_val)
+                    if drop_tools:
+                        body.pop("tools", None)
+                    elif converted_tc is not None:
+                        body["tool_choice"] = converted_tc
+            for unsupported_key in (
+                "stream_options",
+                "presence_penalty",
+                "frequency_penalty",
+                "logit_bias",
+                "seed",
+                "user",
+                "parallel_tool_calls",
+            ):
+                body.pop(unsupported_key, None)
             if "max_tokens" not in body:
                 body["max_tokens"] = 1024
             if request.stream:
@@ -210,6 +243,54 @@ class AnthropicAdapter(ProviderAdapter):
             headers=headers,
             json=body if body is not None and request.method.upper() in ("POST", "PUT", "PATCH") else None,
         )
+
+    def _convert_tools(self, tools: Any) -> list[dict[str, Any]]:
+        if not isinstance(tools, list):
+            raise UnsupportedProviderTransformError("tools must be a list")
+        converted: list[dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                raise UnsupportedProviderTransformError("Each tool definition must be an object")
+            if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                fn = tool["function"]
+                name = fn.get("name")
+                if not name:
+                    raise UnsupportedProviderTransformError("Tool function definition missing 'name'")
+                item: dict[str, Any] = {
+                    "name": name,
+                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+                if fn.get("description"):
+                    item["description"] = fn["description"]
+                converted.append(item)
+            elif "name" in tool and "input_schema" in tool:
+                converted.append(tool)
+            else:
+                raise UnsupportedProviderTransformError(
+                    f"Anthropic adapter only supports OpenAI 'function' tools (got {tool.get('type')!r})"
+                )
+        return converted
+
+    @staticmethod
+    def _convert_tool_choice(tool_choice: Any) -> tuple[dict[str, Any] | None, bool]:
+        if isinstance(tool_choice, str):
+            tc = tool_choice.strip().lower()
+            if tc == "auto":
+                return {"type": "auto"}, False
+            if tc == "required":
+                return {"type": "any"}, False
+            if tc == "none":
+                return None, True
+            raise UnsupportedProviderTransformError(f"Unsupported string tool_choice for Anthropic: {tool_choice!r}")
+        if isinstance(tool_choice, dict):
+            if tool_choice.get("type") == "function" and isinstance(tool_choice.get("function"), dict):
+                name = tool_choice["function"].get("name")
+                if not name:
+                    raise UnsupportedProviderTransformError("tool_choice function missing 'name'")
+                return {"type": "tool", "name": name}, False
+            if tool_choice.get("type") in ("auto", "any", "tool"):
+                return tool_choice, False
+        raise UnsupportedProviderTransformError(f"Unsupported tool_choice for Anthropic: {tool_choice!r}")
 
     def _convert_messages(self, messages: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
         """Convert OpenAI messages to Anthropic format, preserving system prompt, tool_calls, and tool results."""
@@ -364,8 +445,145 @@ class AnthropicAdapter(ProviderAdapter):
         }
 
     async def parse_streaming_response(self, response: httpx.Response) -> AsyncIterator[bytes]:
-        async for chunk in response.aiter_bytes():
-            yield chunk
+        """Translate Anthropic SSE events into OpenAI Chat Completions SSE chunks."""
+        msg_id = "chatcmpl-anthropic"
+        model_name = self.model.model_name if self.model else ""
+        prompt_tokens = 0
+        completion_tokens = 0
+        block_tool_index: dict[int, int] = {}
+        next_tool_idx = 0
+        sent_role = False
+        sent_done = False
+        current_event = ""
+
+        def _sse_chunk(
+            delta: dict[str, Any],
+            finish_reason: str | None = None,
+            usage: dict[str, int] | None = None,
+        ) -> bytes:
+            payload: dict[str, Any] = {
+                "id": msg_id,
+                "object": "chat.completion.chunk",
+                "model": model_name,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+            }
+            if usage is not None:
+                payload["usage"] = usage
+            return f"data: {json.dumps(payload)}\n\n".encode()
+
+        async for raw_line in response.aiter_lines():
+            line = raw_line.strip()
+            if not line:
+                current_event = ""
+                continue
+            if line.startswith("event:"):
+                current_event = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                if not sent_done:
+                    sent_done = True
+                    yield b"data: [DONE]\n\n"
+                continue
+            try:
+                evt = json.loads(data_str)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(evt, dict):
+                continue
+
+            # Pass through if already OpenAI-shaped SSE
+            if "choices" in evt:
+                yield f"data: {data_str}\n\n".encode()
+                continue
+
+            evt_type = str(evt.get("type") or current_event)
+            if evt_type == "message_start":
+                msg_obj = evt.get("message") or {}
+                msg_id = str(msg_obj.get("id") or msg_id)
+                model_name = str(msg_obj.get("model") or model_name)
+                prompt_tokens = int((msg_obj.get("usage") or {}).get("input_tokens") or 0)
+                if not sent_role:
+                    sent_role = True
+                    yield _sse_chunk({"role": "assistant", "content": ""})
+            elif evt_type == "content_block_start":
+                idx = int(evt.get("index", 0))
+                cb = evt.get("content_block") or {}
+                if cb.get("type") == "tool_use":
+                    if not sent_role:
+                        sent_role = True
+                        yield _sse_chunk({"role": "assistant", "content": ""})
+                    tc_idx = next_tool_idx
+                    next_tool_idx += 1
+                    block_tool_index[idx] = tc_idx
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": tc_idx,
+                                    "id": cb.get("id", f"call_{tc_idx}"),
+                                    "type": "function",
+                                    "function": {"name": cb.get("name", ""), "arguments": ""},
+                                }
+                            ]
+                        }
+                    )
+            elif evt_type == "content_block_delta":
+                idx = int(evt.get("index", 0))
+                delta_obj = evt.get("delta") or {}
+                d_type = delta_obj.get("type")
+                if d_type == "text_delta":
+                    chunk_delta: dict[str, Any] = {"content": delta_obj.get("text", "")}
+                    if not sent_role:
+                        sent_role = True
+                        chunk_delta["role"] = "assistant"
+                    yield _sse_chunk(chunk_delta)
+                elif d_type == "input_json_delta" and idx in block_tool_index:
+                    tc_idx = block_tool_index[idx]
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": tc_idx,
+                                    "function": {"arguments": delta_obj.get("partial_json", "")},
+                                }
+                            ]
+                        }
+                    )
+            elif evt_type == "message_delta":
+                delta_obj = evt.get("delta") or {}
+                usage_obj = evt.get("usage") or {}
+                if usage_obj.get("output_tokens") is not None:
+                    completion_tokens = int(usage_obj.get("output_tokens") or 0)
+                stop_reason = delta_obj.get("stop_reason")
+                finish_map = {
+                    "tool_use": "tool_calls",
+                    "max_tokens": "length",
+                    "end_turn": "stop",
+                    "stop_sequence": "stop",
+                }
+                finish_reason = finish_map.get(str(stop_reason), "stop" if stop_reason else None)
+                yield _sse_chunk(
+                    {},
+                    finish_reason=finish_reason,
+                    usage={
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                    },
+                )
+            elif evt_type == "message_stop":
+                if not sent_done:
+                    sent_done = True
+                    yield b"data: [DONE]\n\n"
+            elif evt_type == "error":
+                err_payload = json.dumps({"error": evt.get("error") or evt})
+                yield f"data: {err_payload}\n\n".encode()
+
+        if not sent_done:
+            yield b"data: [DONE]\n\n"
 
     def get_models_endpoint(self) -> str:
         return "models"

@@ -1,7 +1,7 @@
-# TokenGuard — Code-Level Engineering Audit Report (`v0.4.0`)
+# TokenGuard — Code-Level Engineering Audit Report (`v0.5.0`)
 
-**Audit Date:** 2026-12-10  
-**Control-Plane Upgrade Scope:** Baseline `60f5c8d` -> `v0.2.0` (`7e7cc17`) -> `v0.3.0` (`1b4ef7a`) -> `v0.4.0`
+**Audit Date:** 2026-12-12
+**Control-Plane Upgrade Scope:** Baseline `60f5c8d` -> `v0.2.0` (`7e7cc17`) -> `v0.3.0` (`1b4ef7a`) -> `v0.4.0` (`bb6a550`) -> **`v0.5.0` (Audit Remediation)**
 
 ---
 

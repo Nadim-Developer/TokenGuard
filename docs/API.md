@@ -1,4 +1,4 @@
-# TokenGuard API Reference (`v0.4.0`)
+# TokenGuard API Reference (`v0.5.0`)
 
 All management endpoints under `/api/v1/*` require authentication unless noted otherwise.
 
@@ -27,7 +27,7 @@ TokenGuard distinguishes three roles:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Basic liveness JSON (`{"status":"healthy","service":"tokenguard","version":"0.4.0"}`). |
+| `GET` | `/health` | Basic liveness JSON (`{"status":"healthy","service":"tokenguard","version":"0.5.0"}`). |
 | `GET` | `/health/live` | Fast process liveness indicator. |
 | `GET` | `/health/ready` | Database readiness check running `SELECT 1`; returns `200` when ready or `503` if SQLite connectivity fails. |
 | `GET` | `/metrics` | Prometheus text exposition metrics (`tokenguard_requests_total`, `tokenguard_request_duration_seconds`, `tokenguard_tokens_total`, `tokenguard_cost_usd_total`, `tokenguard_cache_hits_total`, `tokenguard_provider_retries_total`, `tokenguard_protected_requests_total`, `tokenguard_provider_healthy`). |
@@ -97,9 +97,9 @@ TokenGuard distinguishes three roles:
 - `GET /api/v1/alerts/webhooks` *(admin)*, `POST /api/v1/alerts/webhooks` (`201`, *admin*) — Body `{"name": "ops", "url": "https://..."}`; SSRF-validated outbound webhook registration with sanitized payloads.
 
 ### Cache, Logs, Diagnostics, Settings & Plugins
-- `GET /api/v1/cache/stats`, `GET /api/v1/cache/entries`, `POST /api/v1/cache/clear` *(operator+)*, `POST /api/v1/cache/invalidate` *(operator+)*
+- `GET /api/v1/cache/stats`, `GET /api/v1/cache/entries` (`limit`, `scope`, `search`), `POST /api/v1/cache/clear` *(operator+)*, `POST /api/v1/cache/invalidate` *(operator+)*
 - `GET /api/v1/logs`, `GET /api/v1/logs/download` *(admin)*, `GET /api/v1/diagnostics`, `GET /api/v1/health/providers`
-- `GET /api/v1/settings`, `GET /api/v1/settings/{key}`, `PUT /api/v1/settings/{key}` *(admin)*
+- `GET /api/v1/settings`, `GET /api/v1/settings/{key}`, `PUT /api/v1/settings/{key}` *(admin)* — Persists SQLite settings; dynamically applies safe runtime keys (`pass_through_mode`, `request_timeout_seconds`, `max_request_body_log_chars`, `max_cache_size_mb`, `default_cache_ttl_seconds`) and flags host/port/size/retention keys with `restart_required: true`.
 - `POST /api/v1/admin/export` *(admin)*, `POST /api/v1/admin/backup` *(admin)*, `POST /api/v1/admin/delete-all-data` *(admin)*
 - `GET /api/v1/plugins` — Lists loaded provider plugins (`load_plugins` manifest/entry-point validation).
 

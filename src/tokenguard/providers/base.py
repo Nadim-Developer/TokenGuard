@@ -60,6 +60,10 @@ class UpstreamInvalidResponseError(RuntimeError):
     """Raised when a 2xx/3xx upstream provider returns malformed or non-JSON payload."""
 
 
+class UnsupportedProviderTransformError(ValueError):
+    """Raised when an OpenAI-format parameter cannot be translated safely for the target provider."""
+
+
 class ProviderCircuitBreaker:
     """Thread-safe per-provider failure circuit breaker with cooldown recovery."""
 
@@ -336,7 +340,7 @@ class ProviderAdapter(ABC):
             raise ProviderCircuitOpenError(f"Circuit breaker open for provider '{self.provider.name}'")
 
         settings = get_settings()
-        max_retries = min(max(0, self.provider.max_retries), 3)
+        max_retries = min(max(0, self.provider.max_retries or 0), 3)
         retry_statuses = set(settings.provider.retry_on_status)
         backoff = max(0.1, settings.provider.retry_backoff_factor)
         max_response_bytes = max(1024, settings.provider.max_response_bytes)
@@ -377,12 +381,33 @@ class ProviderAdapter(ABC):
                         upstream_latency_ms=upstream_ms,
                     )
 
-                response = await client.send(http_request)
-                upstream_ms = int((time.perf_counter() - start_ts) * 1000)
-                if _HTTP_REDIRECT_MIN <= response.status_code <= _HTTP_REDIRECT_MAX:
-                    raise RuntimeError(f"Blocked upstream redirect HTTP {response.status_code}")
-                if len(response.content) > max_response_bytes:
-                    raise RuntimeError(f"Upstream response exceeded max_response_bytes ({max_response_bytes})")
+                raw_response = await client.send(http_request, stream=True)
+                try:
+                    if _HTTP_REDIRECT_MIN <= raw_response.status_code <= _HTTP_REDIRECT_MAX:
+                        raise RuntimeError(f"Blocked upstream redirect HTTP {raw_response.status_code}")
+                    content_length_hdr = raw_response.headers.get("content-length")
+                    if content_length_hdr:
+                        try:
+                            if int(content_length_hdr) > max_response_bytes:
+                                raise RuntimeError(
+                                    f"Upstream response exceeded max_response_bytes ({max_response_bytes})"
+                                )
+                        except ValueError:
+                            pass
+                    buf = bytearray()
+                    async for chunk in raw_response.aiter_bytes():
+                        if len(buf) + len(chunk) > max_response_bytes:
+                            raise RuntimeError(f"Upstream response exceeded max_response_bytes ({max_response_bytes})")
+                        buf.extend(chunk)
+                    upstream_ms = int((time.perf_counter() - start_ts) * 1000)
+                    response = httpx.Response(
+                        status_code=raw_response.status_code,
+                        headers=raw_response.headers,
+                        content=bytes(buf),
+                        request=http_request,
+                    )
+                finally:
+                    await raw_response.aclose()
                 if (
                     response.status_code in retry_statuses
                     and attempt < max_retries

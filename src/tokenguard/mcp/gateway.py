@@ -34,6 +34,7 @@ async def handle_unified_mcp_jsonrpc(
     *,
     actor_subject: str = "mcp-client",
     session_tag: str | None = None,
+    tenant_id: str = "default",
 ) -> dict[str, Any]:
     """Route JSON-RPC 2.0 MCP calls across registered active MCP servers through TokenGuard governance."""
     req_id = payload.get("id")
@@ -69,11 +70,13 @@ async def handle_unified_mcp_jsonrpc(
                 if not isinstance(tool, dict):
                     continue
                 tname = str(tool.get("name") or "").strip()
-                if not tname or tname in denylist or (allowlist and tname not in allowlist):
+                qualified = f"{srv.name}__{tname}"
+                candidates = {tname, qualified}
+                if not tname or (candidates & denylist) or (allowlist and not (candidates & allowlist)):
                     continue
                 aggregated.append(
                     {
-                        "name": f"{srv.name}__{tname}",
+                        "name": qualified,
                         "description": f"[{srv.name}] {tool.get('description', '')}".strip(),
                         "inputSchema": tool.get("inputSchema") or {"type": "object"},
                     }
@@ -104,6 +107,7 @@ async def handle_unified_mcp_jsonrpc(
                 arguments=arguments if isinstance(arguments, dict) else {},
                 actor_subject=actor_subject,
                 session_tag=session_tag,
+                tenant_id=tenant_id,
             )
             return {"jsonrpc": "2.0", "id": req_id, "result": call_res["result"]}
         except PermissionError as exc:

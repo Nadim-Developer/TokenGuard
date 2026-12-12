@@ -74,18 +74,7 @@ class AlertAndBudgetManager:
         elif scope_type == "session":
             query = query.where(RequestRecord.session_tag == scope_id)
         elif scope_type == "tenant":
-            # Count tenant-tagged records in JSON metadata cleanly in Python for cross-dialect SQLite safety
-            res = await session.execute(
-                select(RequestRecord.estimated_cost_usd, RequestRecord.request_metadata).where(
-                    RequestRecord.estimated_cost_usd.isnot(None)
-                )
-            )
-            total = 0.0
-            for cost, meta in res.all():
-                t_id = meta.get("tenant_id", "default") if isinstance(meta, dict) else "default"
-                if t_id == scope_id:
-                    total += float(cost or 0)
-            return total
+            query = query.where(RequestRecord.tenant_id == scope_id)
         val = (await session.execute(query)).scalar()
         return float(val or 0.0)
 

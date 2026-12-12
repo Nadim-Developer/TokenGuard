@@ -224,10 +224,11 @@ async def replay_trace_deterministic(
     *,
     override_body: dict[str, Any] | None = None,
     target_model: str | None = None,
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Replay a recorded trace deterministically against MockEngine without paid credentials."""
     original = await session.get(TraceRecord, trace_id)
-    if not original:
+    if not original or (tenant_id and tenant_id not in ("default", original.tenant_id)):
         raise ValueError(f"Trace '{trace_id}' not found")
 
     if override_body is not None:

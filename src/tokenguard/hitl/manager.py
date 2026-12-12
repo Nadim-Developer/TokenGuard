@@ -95,19 +95,18 @@ class HITLManager:
         session: AsyncSession,
         limit: int = 50,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        tenant_id: str | None = None,
     ) -> list[ProtectionEvent]:
         await self.expire_stale_events(session, ttl_seconds=ttl_seconds)
-        res = await session.execute(
-            select(ProtectionEvent)
-            .where(
-                ProtectionEvent.resolved == False,  # noqa: E712
-                ProtectionEvent.action.in_(
-                    [ProtectionAction.PAUSE, ProtectionAction.REQUIRE_APPROVAL, ProtectionAction.BLOCK]
-                ),
-            )
-            .order_by(ProtectionEvent.created_at.desc())
-            .limit(limit)
+        query = select(ProtectionEvent).where(
+            ProtectionEvent.resolved == False,  # noqa: E712
+            ProtectionEvent.action.in_(
+                [ProtectionAction.PAUSE, ProtectionAction.REQUIRE_APPROVAL, ProtectionAction.BLOCK]
+            ),
         )
+        if tenant_id and tenant_id != "default":
+            query = query.where(ProtectionEvent.tenant_id == tenant_id)
+        res = await session.execute(query.order_by(ProtectionEvent.created_at.desc()).limit(limit))
         return list(res.scalars().all())
 
     async def resolve_event(
@@ -165,12 +164,14 @@ class HITLManager:
         if normalized == "approved":
             if event.signal_type == "emergency_stop":
                 await protection_engine.set_emergency_stop(session, False)
+                circuit_breaker.reset()
+            elif isinstance(details.get("provider_id"), str) and details.get("provider_id"):
+                circuit_breaker.reset(str(details["provider_id"]))
             if event.session_tag:
                 res = await session.execute(select(AgentSession).where(AgentSession.session_tag == event.session_tag))
                 agent_sess = res.scalar_one_or_none()
                 if agent_sess:
                     agent_sess.budget_exceeded = False
-            circuit_breaker.reset()
 
         logger.info(
             "HITL protection event resolved",

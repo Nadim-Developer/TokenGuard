@@ -33,7 +33,12 @@ from tokenguard.hitl.manager import hitl_manager
 from tokenguard.optimization.engine import estimate_tokens, optimization_engine
 from tokenguard.protection.dlp import apply_dlp_to_request
 from tokenguard.protection.engine import protection_engine
-from tokenguard.providers.base import ProviderRequest, UpstreamInvalidResponseError, adapter_registry
+from tokenguard.providers.base import (
+    ProviderRequest,
+    UnsupportedProviderTransformError,
+    UpstreamInvalidResponseError,
+    adapter_registry,
+)
 from tokenguard.providers.openai_compatible import CustomOpenAIAdapter  # noqa: F401 - ensures registry init
 from tokenguard.routing.engine import routing_engine
 from tokenguard.storage.database import get_db, get_session
@@ -184,7 +189,7 @@ class EmbeddingsRequest(BaseModel):
 
 
 class _SSEUsageAccumulator:
-    """Incrementally parses SSE chunks to extract observed usage or accumulate streamed text."""
+    """Incrementally parses SSE chunks to extract usage, streamed text, and tool call names."""
 
     def __init__(self) -> None:
         self._buf = ""
@@ -195,6 +200,16 @@ class _SSEUsageAccumulator:
         self.cached_tokens: int | None = None
         self.chunks_streamed: int = 0
         self.bytes_streamed: int = 0
+        self._tool_names_by_index: dict[int, str] = {}
+        self.anthropic_tool_names: list[str] = []
+        self._evaluated_tool_names: set[str] = set()
+
+    def pop_unseen_tool_names(self) -> list[str]:
+        """Return newly completed or observed streamed tool names not yet evaluated."""
+        discovered = list(self._tool_names_by_index.values()) + self.anthropic_tool_names
+        unseen = [n.strip() for n in discovered if n.strip() and n.strip() not in self._evaluated_tool_names]
+        self._evaluated_tool_names.update(unseen)
+        return unseen
 
     def feed(self, chunk: bytes) -> None:
         self.chunks_streamed += 1
@@ -228,7 +243,7 @@ class _SSEUsageAccumulator:
                 if isinstance(details, dict) and details.get("cached_tokens") is not None:
                     self.cached_tokens = int(details["cached_tokens"])
 
-            # Anthropic streaming usage events
+            # Anthropic streaming usage & tool_use events
             if payload.get("type") == "message_start":
                 msg = payload.get("message")
                 if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
@@ -236,13 +251,21 @@ class _SSEUsageAccumulator:
                     if in_tok is not None:
                         self.prompt_tokens = int(in_tok)
             elif (
+                payload.get("type") == "content_block_start"
+                and isinstance(payload.get("content_block"), dict)
+                and payload["content_block"].get("type") == "tool_use"
+            ):
+                t_name = str(payload["content_block"].get("name") or "").strip()
+                if t_name:
+                    self.anthropic_tool_names.append(t_name)
+            elif (
                 payload.get("type") == "message_delta"
                 and isinstance(usage, dict)
                 and usage.get("output_tokens") is not None
             ):
                 self.completion_tokens = int(usage["output_tokens"])
 
-            # Accumulate streamed delta text for fallback estimation
+            # Accumulate streamed delta text & tool_calls for fallback estimation and governance
             choices = payload.get("choices")
             if isinstance(choices, list):
                 for ch in choices:
@@ -254,9 +277,17 @@ class _SSEUsageAccumulator:
                             self.text_parts.append(delta["content"])
                         if isinstance(delta.get("tool_calls"), list):
                             for tc in delta["tool_calls"]:
-                                fn = tc.get("function") if isinstance(tc, dict) else None
-                                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                                    self.text_parts.append(fn["arguments"])
+                                if not isinstance(tc, dict):
+                                    continue
+                                fn = tc.get("function")
+                                if isinstance(fn, dict):
+                                    if isinstance(fn.get("name"), str) and fn["name"]:
+                                        tc_idx = int(tc.get("index", 0))
+                                        self._tool_names_by_index[tc_idx] = (
+                                            self._tool_names_by_index.get(tc_idx, "") + fn["name"]
+                                        )
+                                    if isinstance(fn.get("arguments"), str):
+                                        self.text_parts.append(fn["arguments"])
             delta_obj = payload.get("delta")
             if isinstance(delta_obj, dict) and isinstance(delta_obj.get("text"), str):
                 self.text_parts.append(delta_obj["text"])
@@ -333,11 +364,13 @@ async def proxy_request(
     ctx.requested_model = requested_model
     ctx.request_headers = headers
     ctx.request_body = body
+    tenant_id = sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64) or "default"
 
     request_record = RequestRecord(
         correlation_id=ctx.correlation_id,
         session_tag=ctx.session_tag,
         agent_tag=ctx.agent_tag,
+        tenant_id=tenant_id,
         requested_model=requested_model,
         selected_model=requested_model,
         request_path=full_path,
@@ -379,9 +412,8 @@ async def proxy_request(
         authorization,
         ctx.session_tag,
         ctx.agent_tag,
-        tenant_id=sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64),
+        tenant_id=tenant_id,
     )
-    tenant_id = sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64) or "default"
     est_tokens = estimate_tokens(body, requested_model)
 
     # 0. Virtual Proxy API Key authentication, RPM/TPM limits, allowlists & budget fallback
@@ -390,6 +422,9 @@ async def proxy_request(
         for hdr_key in list(headers.keys()):
             if hdr_key.lower() == "authorization":
                 headers.pop(hdr_key, None)
+        if vk_check.tenant_id:
+            tenant_id = vk_check.tenant_id
+            request_record.tenant_id = tenant_id
         if not vk_check.allowed:
             request_record.status = RequestStatus.BLOCKED
             request_record.error_code = vk_check.error_code or "VIRTUAL_KEY_BLOCKED"
@@ -524,6 +559,7 @@ async def proxy_request(
         session_tag=ctx.session_tag,
         agent_tag=ctx.agent_tag,
         request_id=request_record.id,
+        tenant_id=tenant_id,
     )
     if protection.triggered:
         request_record.protection_triggered = True
@@ -637,12 +673,13 @@ async def proxy_request(
     request_record.optimization_applied = opt_applied
     request_record.optimization_details = opt_details
 
-    dlp_hdr = headers_lower.get("x-tokenguard-dlp")
-    if dlp_hdr in ("off", "redact", "block"):
-        dlp_mode = dlp_hdr
-    else:
-        tp_cfg = await protection_engine.get_tool_policy(session)
-        dlp_mode = str(tp_cfg.get("pii_guard_mode") or "off")
+    tp_cfg = await protection_engine.get_tool_policy(session)
+    server_dlp_mode = str(tp_cfg.get("pii_guard_mode") or "off").lower()
+    dlp_rank = {"off": 0, "redact": 1, "block": 2}
+    if server_dlp_mode not in dlp_rank:
+        server_dlp_mode = "off"
+    dlp_hdr = headers_lower.get("x-tokenguard-dlp", "").strip().lower()
+    dlp_mode = dlp_hdr if dlp_hdr in dlp_rank and dlp_rank[dlp_hdr] > dlp_rank[server_dlp_mode] else server_dlp_mode
     dlp_res = apply_dlp_to_request(opt_body, dlp_mode)
     if dlp_res.blocked:
         request_record.protection_triggered = True
@@ -663,6 +700,7 @@ async def proxy_request(
             tenant_id=tenant_id,
             details={"findings": dlp_res.findings},
         )
+        redacted_for_trace = apply_dlp_to_request(opt_body, "redact").sanitized_body
         await record_trace(
             session=session,
             correlation_id=ctx.correlation_id,
@@ -682,7 +720,7 @@ async def proxy_request(
             completion_tokens=0,
             total_tokens=est_tokens,
             estimated_cost_usd=Decimal("0"),
-            request_body=body,
+            request_body=redacted_for_trace,
             response_body={"error": request_record.error_message},
             spans_data=_build_trace_spans(
                 latency_ms=request_record.latency_ms or 0,
@@ -761,7 +799,7 @@ async def proxy_request(
                 completion_tokens=0,
                 total_tokens=cached_tokens,
                 estimated_cost_usd=Decimal("0"),
-                request_body=body,
+                request_body=opt_body,
                 response_body=cached_payload.get("body"),
                 spans_data=_build_trace_spans(latency_ms=request_record.latency_ms or 0, cache_status="hit"),
                 capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
@@ -925,7 +963,11 @@ async def proxy_request(
                 stream_model = request_record.selected_model
                 stream_provider_id = provider.id
                 stream_session_tag = ctx.session_tag
+                stream_agent_tag = ctx.agent_tag
+                stream_tenant_id = tenant_id
+                stream_vk_id = vk_check.key_id
                 stream_est_in = est_tokens
+                stream_opt_body = opt_body
                 await session.commit()
 
                 async def stream_generator(
@@ -937,11 +979,16 @@ async def proxy_request(
                     prov_id: str = stream_provider_id,
                     sel_model: str | None = stream_model,
                     sess_tag: str | None = stream_session_tag,
+                    ag_tag: str | None = stream_agent_tag,
+                    ten_id: str = stream_tenant_id,
+                    vk_id: str | None = stream_vk_id,
                     est_in: int = stream_est_in,
+                    req_trace_body: dict[str, Any] | None = stream_opt_body,
                 ) -> AsyncIterator[bytes]:
                     acc = _SSEUsageAccumulator()
                     stream_failed = False
                     disconnected = False
+                    stream_blocked: Any = None
                     stream_error: str | None = None
                     try:
                         async for chunk in resp_stream:
@@ -949,6 +996,34 @@ async def proxy_request(
                                 disconnected = True
                                 break
                             acc.feed(chunk)
+                            new_tools = acc.pop_unseen_tool_names()
+                            if new_tools:
+                                async with get_session() as gov_sess:
+                                    t_dec = await protection_engine.evaluate_tool_names(
+                                        gov_sess,
+                                        new_tools,
+                                        declared_only=False,
+                                        request_id=rec_id,
+                                        session_tag=sess_tag,
+                                        agent_tag=ag_tag,
+                                        tenant_id=ten_id,
+                                    )
+                                if t_dec.triggered and not t_dec.allowed:
+                                    stream_blocked = t_dec
+                                    err_payload = json.dumps(
+                                        {
+                                            "error": {
+                                                "message": t_dec.reason,
+                                                "type": "protection_error",
+                                                "code": t_dec.signal_type,
+                                                "action": t_dec.action.value if t_dec.action else "block",
+                                                "event_id": t_dec.event_id,
+                                            }
+                                        }
+                                    )
+                                    yield f"data: {err_payload}\n\n".encode()
+                                    yield b"data: [DONE]\n\n"
+                                    break
                             yield chunk
                     except (asyncio.CancelledError, GeneratorExit):
                         disconnected = True
@@ -972,7 +1047,7 @@ async def proxy_request(
                             c_tok = estimate_tokens({"prompt": "".join(acc.text_parts)}, sel_model)
                         t_tok = acc.total_tokens if acc.total_tokens is not None else (p_tok + c_tok)
 
-                        if stream_failed or disconnected:
+                        if stream_failed or disconnected or stream_blocked is not None:
                             quality = "partial"
                         elif observed:
                             quality = "observed"
@@ -993,7 +1068,28 @@ async def proxy_request(
                                     "chunks_streamed": acc.chunks_streamed,
                                     "bytes_streamed": acc.bytes_streamed,
                                 }
-                                if stream_failed:
+                                if stream_blocked is not None:
+                                    is_pause_stream = bool(
+                                        stream_blocked.action
+                                        and stream_blocked.action.value in ("pause", "require_approval")
+                                    )
+                                    rec.protection_triggered = True
+                                    rec.protection_action = stream_blocked.action
+                                    rec.status = RequestStatus.PAUSED if is_pause_stream else RequestStatus.BLOCKED
+                                    rec.error_code = "TOOL_GOVERNANCE_BLOCKED"
+                                    rec.error_message = stream_blocked.reason
+                                    await record_audit_event(
+                                        finish_sess,
+                                        event_type="tool_policy",
+                                        resource_type="tool_call",
+                                        resource_id=stream_blocked.event_id,
+                                        action="execute_stream",
+                                        outcome="paused" if is_pause_stream else "denied",
+                                        actor_subject=ag_tag or "agent",
+                                        tenant_id=ten_id,
+                                        details={"reason": stream_blocked.reason},
+                                    )
+                                elif stream_failed:
                                     rec.status = RequestStatus.FAILED
                                     rec.error_code = "STREAM_ERROR"
                                     rec.error_message = stream_error
@@ -1016,12 +1112,19 @@ async def proxy_request(
                                     quality=quality,
                                 )
                                 rec.estimated_cost_usd = cost
+                                if vk_id:
+                                    await virtual_key_manager.record_spend(finish_sess, vk_id, cost)
+                                final_code = (
+                                    403
+                                    if stream_blocked is not None
+                                    else (500 if (stream_failed or disconnected) else 200)
+                                )
                                 await record_trace(
                                     session=finish_sess,
                                     correlation_id=rec.correlation_id,
                                     session_tag=sess_tag,
                                     agent_tag=rec.agent_tag,
-                                    tenant_id=str((rec.request_metadata or {}).get("tenant_id") or "default"),
+                                    tenant_id=ten_id,
                                     request_method=req_obj.method,
                                     request_path=rec.request_path,
                                     requested_model=rec.requested_model,
@@ -1029,19 +1132,22 @@ async def proxy_request(
                                     provider_name=prov_id,
                                     routing_decision=rec.routing_decision.value if rec.routing_decision else "primary",
                                     status=rec.status.value,
-                                    status_code=200 if not (stream_failed or disconnected) else 500,
+                                    status_code=final_code,
                                     latency_ms=rec.latency_ms or 0,
                                     prompt_tokens=p_tok,
                                     completion_tokens=c_tok,
                                     total_tokens=t_tok,
                                     estimated_cost_usd=cost,
-                                    request_body=body,
+                                    request_body=req_trace_body,
                                     response_body={"streamed": True, "chunks": acc.chunks_streamed},
                                     spans_data=_build_trace_spans(
                                         latency_ms=rec.latency_ms or 0,
                                         provider_name=prov_id,
                                         routing_decision=(
                                             rec.routing_decision.value if rec.routing_decision else "primary"
+                                        ),
+                                        protection_signal=(
+                                            str(stream_blocked.signal_type) if stream_blocked is not None else None
                                         ),
                                         status=rec.status.value,
                                     ),
@@ -1053,16 +1159,23 @@ async def proxy_request(
                                 metrics_registry.record_cost(prov_id, float(cost))
                                 metrics_registry.record_request(
                                     req_obj.method,
-                                    200 if not (stream_failed or disconnected) else 500,
+                                    final_code,
                                     prov_id,
                                     sel_model,
                                     (rec.latency_ms or 0) / 1000.0,
                                 )
 
+                stream_headers = dict(provider_response.headers)
+                if vk_check.budget_fallback_applied and requested_model:
+                    stream_headers["X-TokenGuard-Budget-Fallback"] = str(requested_model)
+                if prompt_meta:
+                    stream_headers["X-TokenGuard-Prompt-Version"] = f"{prompt_meta['name']}@v{prompt_meta['version']}"
+                if dlp_res.redacted:
+                    stream_headers["X-TokenGuard-DLP-Redacted"] = "true"
                 return StreamingResponse(
                     stream_generator(),
                     status_code=provider_response.status_code,
-                    headers=provider_response.headers,
+                    headers=stream_headers,
                     media_type="text/event-stream",
                 )
 
@@ -1099,6 +1212,7 @@ async def proxy_request(
                     request_id=request_record.id,
                     session_tag=ctx.session_tag,
                     agent_tag=ctx.agent_tag,
+                    tenant_id=tenant_id,
                 )
                 if resp_tool_dec.triggered and not resp_tool_dec.allowed:
                     request_record.protection_triggered = True
@@ -1267,7 +1381,7 @@ async def proxy_request(
                 completion_tokens=c_tokens,
                 total_tokens=t_tokens,
                 estimated_cost_usd=Decimal(str(request_record.estimated_cost_usd or 0)),
-                request_body=body,
+                request_body=opt_body,
                 response_body=provider_response.body,
                 spans_data=_build_trace_spans(
                     latency_ms=request_record.latency_ms or 0,
@@ -1312,6 +1426,21 @@ async def proxy_request(
                 headers=resp_headers,
                 media_type="application/json",
             )
+        except UnsupportedProviderTransformError as exc:
+            await adapter.close()
+            request_record.status = RequestStatus.FAILED
+            request_record.error_code = "UNSUPPORTED_TRANSFORM"
+            request_record.error_message = str(exc)
+            request_record.completed_at = datetime.now(UTC)
+            request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+            await session.commit()
+            return Response(
+                content=json.dumps(
+                    {"error": {"message": str(exc), "type": "invalid_request_error", "code": "unsupported_transform"}}
+                ),
+                status_code=400,
+                media_type="application/json",
+            )
         except UpstreamInvalidResponseError as exc:
             await adapter.close()
             last_error_code = "INVALID_UPSTREAM_RESPONSE"
@@ -1334,6 +1463,7 @@ async def proxy_request(
                 session_tag=ctx.session_tag,
                 agent_tag=ctx.agent_tag,
                 request_id=request_record.id,
+                tenant_id=tenant_id,
             )
             logger.warning(
                 "Candidate provider failed",

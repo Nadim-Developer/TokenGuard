@@ -30,9 +30,15 @@ target_metadata = Base.metadata
 
 
 def get_url() -> str:
-    """Get database URL from settings."""
-    settings = get_settings()
-    return settings.database.url
+    """Get database URL from explicit Alembic config override or active settings."""
+    configured = (config.get_main_option("sqlalchemy.url") or "").strip()
+    if configured and configured != "sqlite+aiosqlite:///./data/tokenguard.db":
+        url = configured
+    else:
+        url = get_settings().database.url
+    if url.startswith("sqlite:///"):
+        return url.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
+    return url
 
 
 def run_migrations_offline() -> None:
@@ -69,12 +75,16 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Run migrations in async mode."""
     configuration = config.get_section(config.config_ini_section)
-    configuration["sqlalchemy.url"] = get_url()
+    url = get_url()
+    configuration["sqlalchemy.url"] = url
+    engine_kwargs: dict[str, object] = {}
+    if "sqlite" in url:
+        engine_kwargs["poolclass"] = pool.NullPool
 
     connectable = async_engine_from_config(
         configuration,
         prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
+        **engine_kwargs,
     )
 
     async with connectable.connect() as connection:

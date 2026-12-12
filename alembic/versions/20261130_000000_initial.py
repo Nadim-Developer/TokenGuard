@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.sqlite import JSON
 
 from alembic import op
+
+JSON = sa.JSON
 
 # revision identifiers
 revision = "20261130_000000_initial"

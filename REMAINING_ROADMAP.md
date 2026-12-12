@@ -1,17 +1,15 @@
-# TokenGuard — Remaining Roadmap (`Post-0.4.0`)
+# TokenGuard — Remaining Roadmap (`Post-0.5.0`)
 
-All items targeted in the `0.2.0`–`0.4.0` security, control-plane, and competitor-parity releases (virtual proxy keys, weighted model groups, pre-upstream/MCP DLP, versioned prompt registry, trace feedback scores & golden datasets, unified `/mcp` JSON-RPC aggregator, CSP nonce template hardening, and SQLAlchemy 2.x / `mypy` verification) are now **complete in `0.4.0`**.
+All `0.2.0`–`0.5.0` single-node security, accounting, tenant-isolation, OIDC JWKS, Anthropic streaming/tool translation, MCP governance, dashboard, and packaging remediations are implemented in `v0.5.0`.
 
-The items below remain intentionally scoped for future releases:
+The items below remain **genuinely unfinished / deferred / not yet verified**:
 
-## Future Enhancements
-1. **Multi-Worker / Shared Redis Coordination**:
-   - Currently `TG_PROXY_WORKERS` is intentionally constrained to `1` so in-memory rate limiters, circuit breakers, and HITL `asyncio.Event` waiters remain coherent. Adding an optional Redis backend would unlock horizontal multi-worker scaling.
-2. **PostgreSQL Production Migration Validation**:
-   - TokenGuard targets local-first SQLite (`aiosqlite` + WAL) out of the box. Dedicated PostgreSQL (`asyncpg`) schema migration testing and pooling benchmarks remain future work.
-3. **Additional Provider Streaming Normalization**:
-   - Non-streaming Anthropic `/v1/messages` responses normalize to OpenAI format; expanding unified streaming chunk translation across Bedrock/Vertex native formats can follow if needed.
-4. **Signed Windows Desktop Tray / Installer Packaging (`packaging/`)**:
-   - Package a code-signed Windows desktop tray utility / MSIX/Inno installer so restricted Windows AppLocker workstations can install signed scripts without blocking `.exe` entry-point shims or `.pyd` extensions.
-5. **Distributed Tracing Exporter Configuration**:
-   - OpenTelemetry spans and Prometheus `/metrics` are wired in `core/observability.py`; pre-packaged OTLP collector dashboards and Grafana JSON exports can be added as optional deployment extras.
+## Future Work & Unverified Environments
+1. **Distributed Multi-Worker Redis Coordination**:
+   - Wire atomic Redis sliding windows / Pub/Sub across `RateLimitMiddleware`, `LoginRateLimiter`, `VirtualKeyManager`, `ProviderCircuitBreaker`, `ProtectionEngine`, `HITLManager` waiters, and session nonce revocations before lifting the fail-closed `TG_PROXY_WORKERS == 1` startup guard, and verify with live multi-worker + Redis + PostgreSQL integration tests in CI.
+2. **PostgreSQL (`asyncpg`) Live Verification**:
+   - ORM and all 6 Alembic migrations use database-portable types (`sa.JSON`, dialect-scoped `NullPool`), **not yet executed against a live PostgreSQL server** in CI/local runs.
+3. **Headless Browser E2E Suite & Live Paid LLM Tests**:
+   - Add headless Playwright DOM verification under strict CSP nonces, and run opt-in live external `/v1/chat/completions` tests against OpenAI/Anthropic/Ollama credentials (`TG_RUN_LIVE_TESTS=1`).
+4. **Bedrock / Vertex Native Formats & Signed Windows Packaging**:
+   - Extend streaming translation beyond OpenAI & Anthropic (e.g., AWS Bedrock / Vertex AI), complete `packaging/` Windows installer/tray tooling, and add an active OTLP HTTP/gRPC exporter for `TG_OBS_TELEMETRY_EXPORT_ENABLED=true`.

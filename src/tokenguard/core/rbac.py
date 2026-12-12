@@ -20,17 +20,16 @@ def _hash_token(raw_token: str) -> str:
 
 
 def _load_records(settings: Settings | None = None) -> list[dict[str, Any]]:
-    try:
-        raw = get_vault(settings).get_secret(_RBAC_VAULT_REF)
-    except SecretVaultError:
-        return []
+    raw = get_vault(settings).get_secret(_RBAC_VAULT_REF)
     if not raw:
         return []
     try:
         parsed = json.loads(raw)
-        return parsed if isinstance(parsed, list) else []
-    except json.JSONDecodeError:
-        return []
+    except json.JSONDecodeError as exc:
+        raise SecretVaultError("Corrupted RBAC token record JSON inside SecretVault") from exc
+    if not isinstance(parsed, list):
+        raise SecretVaultError("Unexpected RBAC token structure inside SecretVault")
+    return parsed
 
 
 def _save_records(records: list[dict[str, Any]], settings: Settings | None = None) -> None:

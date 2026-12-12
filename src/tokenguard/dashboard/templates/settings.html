@@ -4,6 +4,9 @@
 {% block content %}
 <div class="space-y-6 max-w-3xl">
     <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Settings</h2>
+    <div id="settings-runtime-banner" class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
+        <strong>Runtime Note:</strong> Pass-through mode, request timeout, log body length, cache size, and cache TTL apply immediately in-memory for the active worker. Host/port binding, max request size, data directory, and retention changes persist to SQLite and require restarting TokenGuard (or setting corresponding <code>TG_*</code> environment variables).
+    </div>
 
     <!-- General Settings -->
     <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
@@ -142,10 +145,20 @@
 
     async function saveSettings(settings) {
         try {
+            let anyRestartRequired = false;
+            let anyRuntimeApplied = false;
             for (const [key, value] of Object.entries(settings)) {
-                await apiPut(`/settings/${key}`, { value: String(value), value_type: typeof value === 'boolean' ? 'bool' : 'string' });
+                const res = await apiPut(`/settings/${key}`, { value: String(value), value_type: typeof value === 'boolean' ? 'bool' : 'string' });
+                if (res.restart_required) anyRestartRequired = true;
+                if (res.runtime_applied) anyRuntimeApplied = true;
             }
-            showToast('Settings saved', 'success');
+            if (anyRestartRequired && anyRuntimeApplied) {
+                showToast('Settings saved (some changes apply live; host/port/size/retention require restart)', 'warning');
+            } else if (anyRestartRequired) {
+                showToast('Settings persisted (server restart required for changes to take effect)', 'warning');
+            } else {
+                showToast('Settings applied live', 'success');
+            }
         } catch (error) {
             showToast('Failed to save settings: ' + error.message, 'error');
         }

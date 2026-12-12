@@ -200,6 +200,9 @@ class RequestRecord(Base):
     correlation_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     session_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     agent_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
 
     # Request info
     requested_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -301,6 +304,9 @@ class ProtectionEvent(Base):
     )
     session_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     agent_tag: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
 
     signal_type: Mapped[str] = mapped_column(
         String(50), nullable=False, comment="loop|retry|token_volume|budget|frequency"
@@ -593,6 +599,9 @@ class Dataset(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 

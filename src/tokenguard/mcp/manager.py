@@ -205,6 +205,7 @@ class MCPManager:
         arguments: dict[str, Any],
         actor_subject: str = "agent",
         session_tag: str | None = None,
+        tenant_id: str = "default",
         hitl_wait_seconds: float = 0.0,
     ) -> dict[str, Any]:
         srv = await session.get(MCPServer, server_id)
@@ -213,13 +214,15 @@ class MCPManager:
         if not srv.enabled:
             raise PermissionError(f"MCP server '{srv.name}' is disabled")
 
-        # Enforce unified tool permission & dangerous-tool HITL policy
+        # Enforce unified tool permission & dangerous-tool HITL policy (server-qualified & legacy unqualified)
         decision = await protection_engine.evaluate_tool_names(
             session,
             [tool_name],
             declared_only=False,
             session_tag=session_tag,
             agent_tag=actor_subject,
+            tenant_id=tenant_id,
+            server_name=srv.name,
         )
         if decision.triggered and not decision.allowed:
             is_pause = bool(decision.action and decision.action.value in ("pause", "require_approval"))
@@ -236,6 +239,7 @@ class MCPManager:
                         action="tools/call",
                         outcome=outcome,
                         actor_subject=actor_subject,
+                        tenant_id=tenant_id,
                         details={"event_id": decision.event_id, "reason": decision.reason},
                     )
                     await session.flush()
@@ -249,14 +253,36 @@ class MCPManager:
                     action="tools/call",
                     outcome="paused" if is_pause else "denied",
                     actor_subject=actor_subject,
+                    tenant_id=tenant_id,
                     details={"event_id": decision.event_id, "reason": decision.reason},
                 )
                 await session.flush()
                 raise PermissionError(f"{decision.reason} (event_id={decision.event_id})")
 
+        tool_policy = await protection_engine.get_tool_policy(session)
+        dlp_mode = str(tool_policy.get("pii_guard_mode") or "off").lower()
+        effective_args = arguments
+        if dlp_mode != "off":
+            cleaned_args, arg_findings = sanitize_mcp_payload(arguments)
+            if dlp_mode == "block" and arg_findings:
+                await record_audit_event(
+                    session,
+                    event_type="mcp_dlp",
+                    resource_type="mcp_tool",
+                    resource_id=f"{srv.name}:{tool_name}",
+                    action="tools/call",
+                    outcome="denied",
+                    actor_subject=actor_subject,
+                    tenant_id=tenant_id,
+                    details={"findings": arg_findings, "mode": "block", "direction": "request"},
+                )
+                await session.flush()
+                raise PermissionError(f"MCP tool '{tool_name}' request blocked by DLP: {arg_findings}")
+            effective_args = cleaned_args if isinstance(cleaned_args, dict) else arguments
+
         t0 = time.perf_counter()
         if srv.transport == "http":
-            res = await _rpc_http(srv.endpoint, "tools/call", {"name": tool_name, "arguments": arguments})
+            res = await _rpc_http(srv.endpoint, "tools/call", {"name": tool_name, "arguments": effective_args})
         else:
             resps = await _rpc_stdio(
                 srv.endpoint,
@@ -265,7 +291,7 @@ class MCPManager:
                         "jsonrpc": "2.0",
                         "id": "1",
                         "method": "tools/call",
-                        "params": {"name": tool_name, "arguments": arguments},
+                        "params": {"name": tool_name, "arguments": effective_args},
                     }
                 ],
             )
@@ -276,12 +302,22 @@ class MCPManager:
             res = resps[0].get("result", {})
 
         # Post-tool DLP sanitization before feeding MCP output back into agent context
-        tool_policy = await protection_engine.get_tool_policy(session)
-        dlp_mode = str(tool_policy.get("pii_guard_mode") or "off").lower()
         dlp_findings: list[str] = []
         if dlp_mode != "off":
             cleaned_res, dlp_findings = sanitize_mcp_payload(res)
             if dlp_mode == "block" and dlp_findings:
+                await record_audit_event(
+                    session,
+                    event_type="mcp_dlp",
+                    resource_type="mcp_tool",
+                    resource_id=f"{srv.name}:{tool_name}",
+                    action="tools/call",
+                    outcome="denied",
+                    actor_subject=actor_subject,
+                    tenant_id=tenant_id,
+                    details={"findings": dlp_findings, "mode": "block", "direction": "response"},
+                )
+                await session.flush()
                 raise PermissionError(f"MCP tool '{tool_name}' response blocked by DLP: {dlp_findings}")
             res = cleaned_res
 
@@ -292,7 +328,7 @@ class MCPManager:
             correlation_id=corr_id,
             session_tag=session_tag,
             agent_tag=actor_subject,
-            tenant_id="default",
+            tenant_id=tenant_id,
             request_method="MCP",
             request_path=f"mcp://{srv.name}/tools/{tool_name}",
             requested_model=None,
@@ -326,6 +362,7 @@ class MCPManager:
             action="tools/call",
             outcome="allowed",
             actor_subject=actor_subject,
+            tenant_id=tenant_id,
             details={"latency_ms": latency_ms, "transport": srv.transport},
         )
         await session.flush()

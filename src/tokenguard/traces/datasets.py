@@ -23,9 +23,10 @@ async def add_trace_score(
     label: str | None = None,
     comment: str | None = None,
     source: str = "user",
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     trace = await session.get(TraceRecord, trace_id)
-    if not trace:
+    if not trace or (tenant_id and tenant_id not in ("default", trace.tenant_id)):
         raise ValueError(f"Trace '{trace_id}' not found")
     sc = TraceScore(
         id=str(uuid.uuid4()),
@@ -50,7 +51,15 @@ async def add_trace_score(
     }
 
 
-async def list_trace_scores(session: AsyncSession, trace_id: str) -> list[dict[str, Any]]:
+async def list_trace_scores(
+    session: AsyncSession,
+    trace_id: str,
+    tenant_id: str | None = None,
+) -> list[dict[str, Any]]:
+    if tenant_id and tenant_id != "default":
+        trace = await session.get(TraceRecord, trace_id)
+        if not trace or trace.tenant_id != tenant_id:
+            raise ValueError(f"Trace '{trace_id}' not found")
     rows = (
         (
             await session.execute(
@@ -75,27 +84,33 @@ async def list_trace_scores(session: AsyncSession, trace_id: str) -> list[dict[s
     ]
 
 
-async def create_dataset(session: AsyncSession, *, name: str, description: str | None = None) -> dict[str, Any]:
+async def create_dataset(
+    session: AsyncSession,
+    *,
+    name: str,
+    description: str | None = None,
+    tenant_id: str = "default",
+) -> dict[str, Any]:
     clean_name = name.strip()
     existing = (await session.execute(select(Dataset).where(Dataset.name == clean_name))).scalar_one_or_none()
     if existing:
         raise ValueError(f"Dataset '{clean_name}' already exists")
-    ds = Dataset(id=str(uuid.uuid4()), name=clean_name, description=description)
+    ds = Dataset(id=str(uuid.uuid4()), name=clean_name, tenant_id=tenant_id, description=description)
     session.add(ds)
     await session.flush()
-    return {"id": ds.id, "name": ds.name, "description": ds.description, "item_count": 0}
+    return {"id": ds.id, "name": ds.name, "tenant_id": ds.tenant_id, "description": ds.description, "item_count": 0}
 
 
-async def list_datasets(session: AsyncSession) -> list[dict[str, Any]]:
-    rows = (
-        (await session.execute(select(Dataset).options(selectinload(Dataset.items)).order_by(desc(Dataset.created_at))))
-        .scalars()
-        .all()
-    )
+async def list_datasets(session: AsyncSession, tenant_id: str | None = None) -> list[dict[str, Any]]:
+    query = select(Dataset).options(selectinload(Dataset.items)).order_by(desc(Dataset.created_at))
+    if tenant_id and tenant_id != "default":
+        query = query.where(Dataset.tenant_id == tenant_id)
+    rows = (await session.execute(query)).scalars().all()
     return [
         {
             "id": d.id,
             "name": d.name,
+            "tenant_id": d.tenant_id,
             "description": d.description,
             "item_count": len(d.items),
             "created_at": d.created_at.isoformat() if d.created_at else None,
@@ -110,13 +125,21 @@ async def add_trace_to_dataset(
     trace_id: str,
     dataset_name: str,
     assertions: dict[str, Any] | None = None,
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     trace = await session.get(TraceRecord, trace_id)
-    if not trace:
+    if not trace or (tenant_id and tenant_id not in ("default", trace.tenant_id)):
         raise ValueError(f"Trace '{trace_id}' not found")
     ds = (await session.execute(select(Dataset).where(Dataset.name == dataset_name.strip()))).scalar_one_or_none()
+    if ds and tenant_id and tenant_id not in ("default", ds.tenant_id):
+        raise ValueError(f"Dataset '{dataset_name.strip()}' belongs to another tenant")
     if not ds:
-        ds = Dataset(id=str(uuid.uuid4()), name=dataset_name.strip(), description=f"Curated from trace {trace_id}")
+        ds = Dataset(
+            id=str(uuid.uuid4()),
+            name=dataset_name.strip(),
+            tenant_id=trace.tenant_id or (tenant_id or "default"),
+            description=f"Curated from trace {trace_id}",
+        )
         session.add(ds)
         await session.flush()
 
@@ -160,11 +183,12 @@ async def run_dataset_evaluation(
     *,
     dataset_id: str,
     target_model: str = "tg-mock",
+    tenant_id: str | None = None,
 ) -> dict[str, Any]:
     ds = (
         await session.execute(select(Dataset).where(Dataset.id == dataset_id).options(selectinload(Dataset.items)))
     ).scalar_one_or_none()
-    if not ds:
+    if not ds or (tenant_id and tenant_id not in ("default", ds.tenant_id)):
         raise ValueError("Dataset not found")
     if not ds.items:
         raise ValueError("Dataset has no items")

@@ -237,12 +237,13 @@ class CacheEngine:
             except IntegrityError:
                 res2 = await session.execute(select(CacheEntry).where(CacheEntry.key_hash == key_hash))
                 existing = res2.scalar_one_or_none()
-                if existing:
-                    existing.response_status = status_code
-                    existing.response_body_hash = resp_hash
-                    existing.expires_at = expires_at
-                    existing.invalidated_at = None
-                    existing.invalidation_reason = None
+                if not existing:
+                    raise
+                existing.response_status = status_code
+                existing.response_body_hash = resp_hash
+                existing.expires_at = expires_at
+                existing.invalidated_at = None
+                existing.invalidation_reason = None
         await session.flush()
         await self.enforce_size_limit(session)
         return key_hash
@@ -337,7 +338,7 @@ class CacheEngine:
                 )
             )
         ).all()
-        estimated_savings = sum(float(cost) * max(1, hits) for hits, cost in savings_rows if cost is not None)
+        estimated_savings = sum(float(cost) * max(0, hits or 0) for hits, cost in savings_rows if cost is not None)
         total_size_bytes = sum(f.stat().st_size for f in self._cache_dir().glob("*.json") if f.is_file())
         denom = total_entries + total_hits
         return {

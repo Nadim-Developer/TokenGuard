@@ -227,9 +227,11 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def enforce_localhost_binding(self) -> Settings:
         """Prevent accidental exposure on non-loopback interfaces and disallow unsafe multi-worker SQLite."""
-        has_shared_backends = self.redis.enabled and "sqlite" not in self.database.url
-        if self.proxy.workers != 1 and not has_shared_backends:
-            raise ValueError("proxy.workers > 1 requires both TG_REDIS_ENABLED=true and a non-SQLite database backend")
+        if self.proxy.workers != 1:
+            raise ValueError(
+                "proxy.workers > 1 is unsupported (fail-closed) until distributed coordination across "
+                "rate limiters, circuit breakers, and HITL waiters is wired to TG_REDIS_ENABLED=true + PostgreSQL"
+            )
         if self.security.bind_localhost_only:
             for host_name, host_val in (("proxy.host", self.proxy.host), ("dashboard.host", self.dashboard.host)):
                 if not _is_loopback_host(host_val):

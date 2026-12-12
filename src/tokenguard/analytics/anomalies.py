@@ -16,15 +16,17 @@ _MIN_TOKEN_SPIKE = 100
 _FAILURE_RATE_WARN = 0.25
 
 
-async def detect_anomalies(session: AsyncSession, hours: int = 24) -> dict[str, Any]:
+async def detect_anomalies(
+    session: AsyncSession,
+    hours: int = 24,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
     """Inspect recent requests using median-anchored heuristics (advisory only)."""
     since = datetime.now(UTC) - timedelta(hours=hours)
-    res = await session.execute(
-        select(RequestRecord)
-        .where(RequestRecord.started_at >= since)
-        .order_by(desc(RequestRecord.started_at))
-        .limit(500)
-    )
+    stmt = select(RequestRecord).where(RequestRecord.started_at >= since)
+    if tenant_id and tenant_id != "default":
+        stmt = stmt.where(RequestRecord.tenant_id == tenant_id)
+    res = await session.execute(stmt.order_by(desc(RequestRecord.started_at)).limit(500))
     records = list(res.scalars().all())
     findings: list[dict[str, Any]] = []
 

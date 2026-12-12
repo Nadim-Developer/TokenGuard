@@ -3,8 +3,8 @@
 ## Supported Platforms & Backends
 - **Python**: `3.11`, `3.12`, `3.13`, `3.14` (GitHub Actions matrix across `ubuntu-latest`, `windows-latest`, and `macos-latest`).
 - **OS**: Linux, macOS, Windows 11 (verified in workspace `.venv` with Windows AppLocker policies).
-- **Default Single-Node Mode**: Uses SQLite (`sqlite+aiosqlite`, WAL mode, `busy_timeout=5000`, `foreign_keys=ON`) + in-memory coordination (`TG_PROXY_WORKERS=1`).
-- **Team / Multi-Worker Mode**: Install optional extras `pip install 'tokenguard[postgres,redis]'`, configure PostgreSQL (`TG_DB_URL=postgresql+asyncpg://...`) + Redis (`TG_REDIS_ENABLED=true`, `TG_REDIS_URL=redis://...`) before setting `TG_PROXY_WORKERS > 1`. Starting `workers > 1` with SQLite or without Redis is blocked fail-closed.
+- **Default Supported Mode**: Runs single-worker (`TG_PROXY_WORKERS=1`) with SQLite (`sqlite+aiosqlite`, WAL mode, `busy_timeout=5000`, `foreign_keys=ON`) and in-process coordination (`InMemoryCoordinationBackend`).
+- **Unsupported Multi-Worker Scaling (`workers > 1`)**: TokenGuard **fails closed at startup** whenever `TG_PROXY_WORKERS > 1` (even if `TG_REDIS_ENABLED=true` and PostgreSQL are configured), because distributed coordination across rate limiters, circuit breakers, virtual key RPM/TPM windows, HITL waiters, and session revocations is not yet wired for multi-worker runtime execution. Optional `[postgres,redis]` extras are preparatory only and remain **unverified** without live PostgreSQL and Redis infrastructure.
 
 ## Security Defaults & Local Providers
 - **Localhost Binding**: `TG_SECURITY_BIND_LOCALHOST_ONLY=true` binds Proxy (`8080`) and Dashboard (`8081`) strictly to loopback interfaces.

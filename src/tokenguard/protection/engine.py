@@ -174,8 +174,10 @@ class ProtectionEngine:
         request_id: str | None = None,
         session_tag: str | None = None,
         agent_tag: str | None = None,
+        tenant_id: str = "default",
+        server_name: str | None = None,
     ) -> ProtectionDecision:
-        """Evaluate tool names against allowlist, denylist, and dangerous-tool HITL rules."""
+        """Evaluate tool names (optionally server-qualified) against allowlist, denylist, and HITL rules."""
         if not tool_names:
             return ProtectionDecision()
         policy = await self.get_tool_policy(session)
@@ -184,19 +186,23 @@ class ProtectionEngine:
         req_approval = set(policy.get("require_approval") or [])
 
         for tname in tool_names:
-            if tname in denylist:
-                reason = f"Tool '{tname}' is explicitly denied by governance policy"
+            qualified = f"{server_name}__{tname}" if server_name and "__" not in tname else tname
+            candidates = {tname, qualified}
+            if candidates & denylist:
+                matched = qualified if qualified in denylist else tname
+                reason = f"Tool '{matched}' is explicitly denied by governance policy"
                 ev = await self._record_event(
                     session=session,
                     request_id=request_id,
                     session_tag=session_tag,
                     agent_tag=agent_tag,
+                    tenant_id=tenant_id,
                     signal_type="tool_denylist",
                     threshold_value=1.0,
                     actual_value=1.0,
                     action=ProtectionAction.BLOCK,
                     reason=reason,
-                    details={"tool_name": tname},
+                    details={"tool_name": matched, "server_name": server_name},
                 )
                 return ProtectionDecision(
                     triggered=True,
@@ -208,19 +214,20 @@ class ProtectionEngine:
                     reason=reason,
                     event_id=ev.id,
                 )
-            if allowlist and tname not in allowlist:
-                reason = f"Tool '{tname}' is not in the permitted tool allowlist"
+            if allowlist and not (candidates & allowlist):
+                reason = f"Tool '{qualified}' is not in the permitted tool allowlist"
                 ev = await self._record_event(
                     session=session,
                     request_id=request_id,
                     session_tag=session_tag,
                     agent_tag=agent_tag,
+                    tenant_id=tenant_id,
                     signal_type="tool_allowlist",
                     threshold_value=1.0,
                     actual_value=1.0,
                     action=ProtectionAction.BLOCK,
                     reason=reason,
-                    details={"tool_name": tname},
+                    details={"tool_name": qualified, "server_name": server_name},
                 )
                 return ProtectionDecision(
                     triggered=True,
@@ -232,19 +239,21 @@ class ProtectionEngine:
                     reason=reason,
                     event_id=ev.id,
                 )
-            if not declared_only and tname in req_approval:
-                reason = f"Dangerous tool '{tname}' requires human approval before execution"
+            if not declared_only and (candidates & req_approval):
+                matched = qualified if qualified in req_approval else tname
+                reason = f"Dangerous tool '{matched}' requires human approval before execution"
                 ev = await self._record_event(
                     session=session,
                     request_id=request_id,
                     session_tag=session_tag,
                     agent_tag=agent_tag,
+                    tenant_id=tenant_id,
                     signal_type="dangerous_tool",
                     threshold_value=1.0,
                     actual_value=1.0,
                     action=ProtectionAction.REQUIRE_APPROVAL,
                     reason=reason,
-                    details={"tool_name": tname},
+                    details={"tool_name": matched, "server_name": server_name},
                 )
                 return ProtectionDecision(
                     triggered=True,
@@ -266,6 +275,7 @@ class ProtectionEngine:
         request_id: str | None = None,
         session_tag: str | None = None,
         agent_tag: str | None = None,
+        tenant_id: str = "default",
     ) -> ProtectionDecision:
         if not body:
             return ProtectionDecision()
@@ -294,6 +304,7 @@ class ProtectionEngine:
                         request_id=request_id,
                         session_tag=session_tag,
                         agent_tag=agent_tag,
+                        tenant_id=tenant_id,
                         signal_type="prompt_injection",
                         threshold_value=1.0,
                         actual_value=1.0,
@@ -321,6 +332,7 @@ class ProtectionEngine:
         request_id: str | None = None,
         session_tag: str | None = None,
         agent_tag: str | None = None,
+        tenant_id: str = "default",
     ) -> ProtectionDecision:
         """Inspect LLM-proposed tool_calls before returning response to caller."""
         if not isinstance(response_body, dict):
@@ -342,6 +354,7 @@ class ProtectionEngine:
             request_id=request_id,
             session_tag=session_tag,
             agent_tag=agent_tag,
+            tenant_id=tenant_id,
         )
 
     async def record_retry(
@@ -351,6 +364,7 @@ class ProtectionEngine:
         session_tag: str | None,
         agent_tag: str | None,
         request_id: str | None,
+        tenant_id: str = "default",
     ) -> ProtectionDecision | None:
         """Track upstream retries in a 60s window and fire 'retry' rule if threshold exceeded."""
         now = time.monotonic()
@@ -372,6 +386,7 @@ class ProtectionEngine:
                         request_id=request_id,
                         session_tag=session_tag,
                         agent_tag=agent_tag,
+                        tenant_id=tenant_id,
                         signal_type="retry",
                         threshold_value=threshold,
                         actual_value=float(len(dq)),
@@ -402,6 +417,7 @@ class ProtectionEngine:
         session_tag: str | None,
         agent_tag: str | None,
         request_id: str | None,
+        tenant_id: str = "default",
     ) -> ProtectionDecision:
         """Check emergency stop, session budget/duration, and configured protection rules."""
         if await self.is_emergency_stopped(session):
@@ -410,6 +426,7 @@ class ProtectionEngine:
                 request_id=request_id,
                 session_tag=session_tag,
                 agent_tag=agent_tag,
+                tenant_id=tenant_id,
                 signal_type="emergency_stop",
                 threshold_value=1.0,
                 actual_value=1.0,
@@ -442,11 +459,17 @@ class ProtectionEngine:
                     request_id=request_id,
                     session_tag=session_tag,
                     agent_tag=agent_tag,
+                    tenant_id=tenant_id,
                 )
                 if decl_dec.triggered and not decl_dec.allowed:
                     return decl_dec
             inj_dec = await self.evaluate_prompt_injection(
-                session, body, request_id=request_id, session_tag=session_tag, agent_tag=agent_tag
+                session,
+                body,
+                request_id=request_id,
+                session_tag=session_tag,
+                agent_tag=agent_tag,
+                tenant_id=tenant_id,
             )
             if inj_dec.triggered and not inj_dec.allowed:
                 return inj_dec
@@ -492,6 +515,7 @@ class ProtectionEngine:
                             request_id=request_id,
                             session_tag=session_tag,
                             agent_tag=agent_tag,
+                            tenant_id=tenant_id,
                             signal_type="budget",
                             threshold_value=float(limit),
                             actual_value=float(spent),
@@ -545,6 +569,7 @@ class ProtectionEngine:
                     request_id=request_id,
                     session_tag=session_tag,
                     agent_tag=agent_tag,
+                    tenant_id=tenant_id,
                     signal_type=signal,
                     threshold_value=threshold,
                     actual_value=actual,
@@ -587,12 +612,14 @@ class ProtectionEngine:
         action: ProtectionAction,
         reason: str,
         details: dict[str, Any],
+        tenant_id: str = "default",
     ) -> ProtectionEvent:
         event = ProtectionEvent(
             id=str(uuid.uuid4()),
             request_id=request_id,
             session_tag=session_tag,
             agent_tag=agent_tag,
+            tenant_id=tenant_id,
             signal_type=signal_type,
             threshold_value=Decimal(str(round(threshold_value, 2))),
             actual_value=Decimal(str(round(actual_value, 2))),

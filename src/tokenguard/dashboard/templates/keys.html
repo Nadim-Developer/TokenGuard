@@ -83,16 +83,24 @@ async function loadVirtualKeys() {
 document.getElementById('vk-tbody')?.addEventListener('click', async (e) => {
     const revBtn = e.target.closest('[data-vk-revoke]');
     if (revBtn) {
-        await apiPost(`/virtual-keys/${encodeURIComponent(revBtn.getAttribute('data-vk-revoke'))}/revoke`, {});
-        showToast('Virtual key revoked', 'warning');
-        loadVirtualKeys();
+        try {
+            await apiPost(`/virtual-keys/${encodeURIComponent(revBtn.getAttribute('data-vk-revoke'))}/revoke`, {});
+            showToast('Virtual key revoked', 'warning');
+            loadVirtualKeys();
+        } catch (err) {
+            showToast('Failed to revoke key: ' + err.message, 'error');
+        }
         return;
     }
     const delBtn = e.target.closest('[data-vk-delete]');
     if (delBtn) {
-        await apiDelete(`/virtual-keys/${encodeURIComponent(delBtn.getAttribute('data-vk-delete'))}`);
-        showToast('Virtual key deleted', 'success');
-        loadVirtualKeys();
+        try {
+            await apiDelete(`/virtual-keys/${encodeURIComponent(delBtn.getAttribute('data-vk-delete'))}`);
+            showToast('Virtual key deleted', 'success');
+            loadVirtualKeys();
+        } catch (err) {
+            showToast('Failed to delete key: ' + err.message, 'error');
+        }
     }
 });
 

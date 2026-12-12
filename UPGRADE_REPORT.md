@@ -1,25 +1,26 @@
-# TokenGuard — Upgrade & Transformation Report (`0.2.0` -> `0.4.0`)
+# TokenGuard — Upgrade & Audit Remediation Report (`v0.4.0` -> `v0.5.0`)
 
-**Date:** 2026-12-10  
-**Baseline:** `60f5c8d` (`backup/pre-upgrade-60f5c8d`) -> `v0.2.0` (`7e7cc17`) -> `v0.3.0` (`1b4ef7a`) -> `v0.4.0`  
+**Date:** 2026-12-12
+**Baseline Audited:** `v0.4.0` (`bb6a55081443360d2e94c122587c38977d736bed`) -> **Target Release:** `v0.5.0`
 **Repository:** `https://github.com/Nadim-Developer/TokenGuard`
 
 ---
 
 ## Executive Summary
 
-Across three engineering arcs (`v0.2.0` hardening, `v0.3.0` control-plane Phases 0–6, and `v0.4.0` competitor-feature parity & browser CSP bugfixes), TokenGuard delivers a cohesive, local-first open-source control plane for AI agents:
+Following the independent engineering audit of `v0.4.0`, release `v0.5.0` delivers both **Phase A (Immediate Security & Accounting Fixes)** and **Phase B (Reliability, Protocol, Dashboard & Packaging Hardening)** in a single coherent release (`0.5.0` across `_version.py`, `pyproject.toml`, Helm chart, runtime `/health`, CLI, CHANGELOG, and docs):
 
-1. **Zero-Key First Run (`v0.3.0`)**: Deterministic `MockProviderAdapter` (`tg-mock`), standalone `tokenguard mock-server`, one-command `tokenguard init [--docker]`, `tokenguard dev`, onboarding UI banner, `OllamaAdapter`, and runnable Docker Dev & Quickstart workflows.
-2. **Traces, Replay & CI Evals (`v0.3.0`)**: `TraceRecord`, chronological `TraceSpan`, `EvalRun`, privacy-safe metadata-only trace defaults (`capture_prompts=false`, `telemetry_export_enabled=false`), deterministic replay (`tokenguard trace`, `/api/v1/traces/{id}/replay`), YAML/JSON assertions (`tokenguard eval`), Traces/Evals dashboard views, and `.github/actions/tokenguard-eval`.
-3. **Governance, MCP & Templates (`v0.3.0`)**: Immutable `AuditEvent` store (`/api/v1/audit-events`), tool allowlists/denylists/HITL approval gates, prompt-injection heuristics, stdio/HTTP MCP discovery & governed execution, secret-free `tokenguard project export|import`, starter stdio/HTTP MCP server, offline framework templates, plugin SDK, Helm/Prometheus manifests, and `CoordinationBackend`.
-4. **Competitor Parity & CSP/Proxy Fixes (`v0.4.0`)**:
-   - **Virtual Proxy Keys** (`tg-vk-...` scoped keys, allowlists, RPM/TPM caps, USD budgets + `budget_fallback_model`, CLI `tokenguard keys`, `/dashboard/keys`)
-   - **Model Groups & Weighted Routing** (`model_alias`/`model_aliases`, seeded `strategy: "weighted"` + automatic fallback)
-   - **Pre-Upstream & MCP PII/Secret DLP** (`pii_guard_mode` `off`/`redact`/`block` in `/dashboard/policies`, `proxy/router.py`, and `mcp/manager.py`)
-   - **Versioned Prompt Registry & Labels** (`PromptTemplate`, `{{var}}` substitution, `tokenguard prompts`, `/dashboard/prompts`, `tokenguard_prompt` proxy injection)
-   - **Trace Feedback Scores & One-Click Golden Datasets** (`TraceScore`, `Dataset`, `DatasetItem`, trace modal curation + eval runner)
-   - **Unified MCP JSON-RPC Gateway** (`POST /mcp` `{server}__{tool}` aggregator + `GET /api/v1/mcp/client-config` `.mcp.json` generator)
-   - **Bug Fixes**: Per-request CSP `nonce` on every inline script and zero inline `on*` attributes across all 18 HTML templates, fail-closed `400` on malformed/negative `Content-Length`, and `400` shape validation for non-list `messages`/`tools`.
+1. **Security & Governance Fixes**:
+   - **Virtual Key Streaming Parity (`BUG-01`, `BUG-05`)**: Recorded atomic SQL `spend_usd` increments on SSE completions, propagated governance response headers on `StreamingResponse`, inspected streamed tool-call deltas to halt denied tools mid-stream, and checked USD budget caps before mutating RPM/TPM windows.
+   - **Monotonic DLP & Clean Traces (`BUG-02`, `BUG-07`)**: Enforced `block > redact > off` precedence against caller `X-TokenGuard-DLP` header downgrades and persisted DLP-sanitized payloads in `TraceRecord`.
+   - **Complete Tenant Isolation (`BUG-04`)**: Added indexed `tenant_id` (`alembic/versions/20261212_000005_tenant_scoping.py`) to `request_records`, `protection_events`, and `datasets`, and enforced SQL-level tenant filtering before pagination plus cross-tenant mutation checks across `/requests`, `/traces*`, `/audit-events`, `/virtual-keys*`, `/datasets*`, `/analytics/*`, `/protection/*`, and MCP calls.
+   - **Fail-Closed Multi-Worker & Vault Integrity (`BUG-03`, `BUG-08`)**: Enforced `proxy.workers == 1` fail-closed at startup until Redis coordination is integrated; added `threading.RLock` around `SecretVault` store mutations and visible HTTP `500` responses when vault corruption breaks RBAC loading.
+   - **JWKS OIDC Signature & Claim Validation (`BUG-06`)**: Added `.well-known/openid-configuration` discovery, JWKS fetching with `kid` key-rotation refresh, `cryptography` RS256/RS384/RS512 & ES256/ES384/ES512 verification, and strict `iss`/`aud`/`exp`/`nbf` validation.
+2. **Protocol, Caching, Migrations, UI & Packaging**:
+   - Fixed exact cache zero-hit savings (`BUG-09`), foreign-key `IntegrityError` handling in `CacheEngine.store()`, scoped HITL circuit-breaker reset (`BUG-10`), Anthropic tool/SSE translation & unsupported `response_format`/`n>1` erroring (`BUG-11`), chunk-metered `max_response_bytes` enforcement + null `max_retries` guard (`BUG-12`), cross-server `{server}__{tool}` MCP policy isolation & bidirectional `mcp_dlp` audits (`BUG-13`), portable `sa.JSON` in initial Alembic migration (`BUG-14`), working cache search/scope filters + dynamic/restart settings feedback + trace score modal rendering + UI error toasts (`BUG-15`), and modern SPDX `pyproject.toml` without unused `tenacity`/`keyring`/`aiohttp` dependencies (`BUG-16`).
 
-See [TEST_RESULTS.md](TEST_RESULTS.md) for exact post-final-edit test, lint, type-check, Alembic, vulnerability audit, and wheel build observations.
+## Unverified Environments / Deferred Work
+- **Multi-Worker Redis Coordination, PostgreSQL Runtime, Live Paid LLM Calls, and Headless Browser E2E Tests**: Not verified locally because PostgreSQL, Redis, live LLM API credentials, and headless Chromium are not available in this environment. Multi-worker startup (`workers > 1`) intentionally fails closed.
+- **Deferred Enhancements**: Wire Redis distributed coordination across rate limiters/circuit breakers/HITL waiters, verify PostgreSQL/Redis in CI services, add Playwright browser suite, and complete Windows desktop installer / live OTLP exporter (`REMAINING_ROADMAP.md`).
+
+See [TEST_RESULTS.md](TEST_RESULTS.md) for exact command outputs and coverage metrics.

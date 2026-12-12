@@ -74,9 +74,14 @@
 <script nonce="{{ request.state.csp_nonce | default('') }}">
     async function loadCache() {
         try {
+            const params = new URLSearchParams({ limit: '100' });
+            const search = document.getElementById('cache-search')?.value.trim();
+            const scope = document.getElementById('cache-scope-filter')?.value;
+            if (search) params.set('search', search);
+            if (scope) params.set('scope', scope);
             const [stats, entries] = await Promise.all([
                 apiGet('/cache/stats'),
-                apiGet('/cache/entries?limit=100'),
+                apiGet(`/cache/entries?${params.toString()}`),
             ]);
             renderStats(stats);
             renderEntries(entries);
@@ -144,9 +149,10 @@
         const btn = e.target.closest('[data-cache-invalidate]');
         if (btn) invalidateCacheEntry(btn.getAttribute('data-cache-invalidate'));
     });
-    document.getElementById('cache-search').addEventListener('keypress', (e) => {
+    document.getElementById('cache-search').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') loadCache();
     });
+    document.getElementById('cache-search').addEventListener('search', loadCache);
     document.getElementById('cache-scope-filter').addEventListener('change', loadCache);
 
     loadCache();

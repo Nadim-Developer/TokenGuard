@@ -165,6 +165,7 @@ def create_app() -> FastAPI:
             payload,
             actor_subject=principal.subject,
             session_tag=getattr(request.state, "session_tag", None),
+            tenant_id=principal.tenant_id,
         )
         await session.commit()
         return JSONResponse(content=res)

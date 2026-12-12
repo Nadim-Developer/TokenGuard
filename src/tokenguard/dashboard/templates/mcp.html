@@ -64,15 +64,24 @@ async function loadMcpServers() {
         `).join('');
         tbody.querySelectorAll('[data-mcp-discover]').forEach(btn => {
             btn.addEventListener('click', async () => {
-                const res = await apiPost(`/mcp/servers/${encodeURIComponent(btn.getAttribute('data-mcp-discover'))}/discover`, {});
-                showToast(`MCP status: ${res.status} (${(res.discovered_tools || []).length} tools)`, res.status === 'active' ? 'success' : 'error');
-                loadMcpServers();
+                try {
+                    const res = await apiPost(`/mcp/servers/${encodeURIComponent(btn.getAttribute('data-mcp-discover'))}/discover`, {});
+                    showToast(`MCP status: ${res.status} (${(res.discovered_tools || []).length} tools)`, res.status === 'active' ? 'success' : 'error');
+                    loadMcpServers();
+                } catch (err) {
+                    showToast('MCP discovery failed: ' + err.message, 'error');
+                }
             });
         });
         tbody.querySelectorAll('[data-mcp-delete]').forEach(btn => {
             btn.addEventListener('click', async () => {
-                await apiDelete(`/mcp/servers/${encodeURIComponent(btn.getAttribute('data-mcp-delete'))}`);
-                loadMcpServers();
+                try {
+                    await apiDelete(`/mcp/servers/${encodeURIComponent(btn.getAttribute('data-mcp-delete'))}`);
+                    showToast('MCP server deleted', 'success');
+                    loadMcpServers();
+                } catch (err) {
+                    showToast('Failed to delete MCP server: ' + err.message, 'error');
+                }
             });
         });
     } catch (err) {

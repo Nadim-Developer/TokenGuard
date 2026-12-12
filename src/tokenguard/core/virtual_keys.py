@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.storage.models import VirtualKey
@@ -109,22 +109,29 @@ class VirtualKeyManager:
             "created_at": vk.created_at.isoformat() if vk.created_at else None,
         }
 
-    async def list_keys(self, session: AsyncSession) -> list[dict[str, Any]]:
-        rows = (await session.execute(select(VirtualKey).order_by(desc(VirtualKey.created_at)))).scalars().all()
+    async def list_keys(self, session: AsyncSession, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        query = select(VirtualKey).order_by(desc(VirtualKey.created_at))
+        if tenant_id and tenant_id != "default":
+            query = query.where(VirtualKey.tenant_id == tenant_id)
+        rows = (await session.execute(query)).scalars().all()
         return [self.serialize_key(k) for k in rows]
 
-    async def revoke_key(self, session: AsyncSession, key_id: str) -> bool:
+    async def revoke_key(self, session: AsyncSession, key_id: str, tenant_id: str | None = None) -> bool:
         vk = await session.get(VirtualKey, key_id)
         if not vk:
             return False
+        if tenant_id and tenant_id not in ("default", vk.tenant_id):
+            raise PermissionError("Virtual key belongs to a different tenant")
         vk.enabled = False
         await session.flush()
         return True
 
-    async def delete_key(self, session: AsyncSession, key_id: str) -> bool:
+    async def delete_key(self, session: AsyncSession, key_id: str, tenant_id: str | None = None) -> bool:
         vk = await session.get(VirtualKey, key_id)
         if not vk:
             return False
+        if tenant_id and tenant_id not in ("default", vk.tenant_id):
+            raise PermissionError("Virtual key belongs to a different tenant")
         await session.delete(vk)
         await session.flush()
         return True
@@ -188,43 +195,6 @@ class VirtualKeyManager:
                 tenant_id=vk.tenant_id,
             )
 
-        now = time.monotonic()
-        with self._lock:
-            if vk.rpm_limit and vk.rpm_limit > 0:
-                rq = self._rpm_windows[vk.id]
-                while rq and (now - rq[0]) > _WINDOW_SECONDS:
-                    rq.popleft()
-                if len(rq) >= vk.rpm_limit:
-                    return VirtualKeyCheckResult(
-                        is_virtual_key=True,
-                        allowed=False,
-                        status_code=429,
-                        error_code="VIRTUAL_KEY_RPM_EXCEEDED",
-                        reason=f"Virtual key RPM limit exceeded ({vk.rpm_limit}/min)",
-                        key_id=vk.id,
-                        key_name=vk.name,
-                        tenant_id=vk.tenant_id,
-                    )
-                rq.append(now)
-
-            if vk.tpm_limit and vk.tpm_limit > 0:
-                tq = self._tpm_windows[vk.id]
-                while tq and (now - tq[0][0]) > _WINDOW_SECONDS:
-                    tq.popleft()
-                current_tok = sum(t for _, t in tq)
-                if current_tok + max(1, estimated_tokens) > vk.tpm_limit:
-                    return VirtualKeyCheckResult(
-                        is_virtual_key=True,
-                        allowed=False,
-                        status_code=429,
-                        error_code="VIRTUAL_KEY_TPM_EXCEEDED",
-                        reason=f"Virtual key TPM limit exceeded ({vk.tpm_limit}/min)",
-                        key_id=vk.id,
-                        key_name=vk.name,
-                        tenant_id=vk.tenant_id,
-                    )
-                tq.append((now, max(1, estimated_tokens)))
-
         effective_model = requested_model
         fallback_applied = False
         if vk.max_budget_usd is not None and float(vk.spend_usd or 0) >= float(vk.max_budget_usd):
@@ -246,6 +216,46 @@ class VirtualKeyManager:
                     tenant_id=vk.tenant_id,
                 )
 
+        now = time.monotonic()
+        with self._lock:
+            if vk.rpm_limit and vk.rpm_limit > 0:
+                rq = self._rpm_windows[vk.id]
+                while rq and (now - rq[0]) > _WINDOW_SECONDS:
+                    rq.popleft()
+                if len(rq) >= vk.rpm_limit:
+                    return VirtualKeyCheckResult(
+                        is_virtual_key=True,
+                        allowed=False,
+                        status_code=429,
+                        error_code="VIRTUAL_KEY_RPM_EXCEEDED",
+                        reason=f"Virtual key RPM limit exceeded ({vk.rpm_limit}/min)",
+                        key_id=vk.id,
+                        key_name=vk.name,
+                        tenant_id=vk.tenant_id,
+                    )
+
+            if vk.tpm_limit and vk.tpm_limit > 0:
+                tq = self._tpm_windows[vk.id]
+                while tq and (now - tq[0][0]) > _WINDOW_SECONDS:
+                    tq.popleft()
+                current_tok = sum(t for _, t in tq)
+                if current_tok + max(1, estimated_tokens) > vk.tpm_limit:
+                    return VirtualKeyCheckResult(
+                        is_virtual_key=True,
+                        allowed=False,
+                        status_code=429,
+                        error_code="VIRTUAL_KEY_TPM_EXCEEDED",
+                        reason=f"Virtual key TPM limit exceeded ({vk.tpm_limit}/min)",
+                        key_id=vk.id,
+                        key_name=vk.name,
+                        tenant_id=vk.tenant_id,
+                    )
+
+            if vk.rpm_limit and vk.rpm_limit > 0:
+                self._rpm_windows[vk.id].append(now)
+            if vk.tpm_limit and vk.tpm_limit > 0:
+                self._tpm_windows[vk.id].append((now, max(1, estimated_tokens)))
+
         return VirtualKeyCheckResult(
             is_virtual_key=True,
             allowed=True,
@@ -260,10 +270,15 @@ class VirtualKeyManager:
     async def record_spend(self, session: AsyncSession, key_id: str | None, cost_usd: Decimal) -> None:
         if not key_id or cost_usd <= 0:
             return
-        vk = await session.get(VirtualKey, key_id)
-        if vk is not None:
-            vk.spend_usd = Decimal(str(vk.spend_usd or 0)) + cost_usd
-            await session.flush()
+        delta = Decimal(str(round(float(cost_usd), 6)))
+        if delta <= 0:
+            return
+        await session.execute(
+            update(VirtualKey)
+            .where(VirtualKey.id == key_id)
+            .values(spend_usd=func.coalesce(VirtualKey.spend_usd, Decimal("0")) + delta)
+        )
+        await session.flush()
 
 
 virtual_key_manager = VirtualKeyManager()

@@ -31,6 +31,9 @@ class SecretVaultError(RuntimeError):
     """Raised when the encrypted SecretVault cannot be read, decrypted, or rotated safely."""
 
 
+_VAULT_LOCK = threading.RLock()
+
+
 def sanitize_log_text(value: str | None, max_len: int = 200) -> str | None:
     """Strip CR/LF and non-printable control characters and bound length to prevent log injection."""
     if value is None:
@@ -124,25 +127,28 @@ class SecretVault:
         """Encrypt and atomically persist a secret without clobbering unreadable vaults."""
         if not plaintext:
             return ref
-        data = self._read_store()
-        data[ref] = plaintext
-        self._write_store(data)
+        with _VAULT_LOCK:
+            data = self._read_store()
+            data[ref] = plaintext
+            self._write_store(data)
         return ref
 
     def get_secret(self, ref: str | None) -> str | None:
         """Retrieve a decrypted secret by reference ID."""
         if not ref:
             return None
-        return self._read_store().get(ref)
+        with _VAULT_LOCK:
+            return self._read_store().get(ref)
 
     def delete_secret(self, ref: str | None) -> None:
         """Delete a stored secret if present, preserving unrelated secrets."""
         if not ref:
             return
-        data = self._read_store()
-        if ref in data:
-            del data[ref]
-            self._write_store(data)
+        with _VAULT_LOCK:
+            data = self._read_store()
+            if ref in data:
+                del data[ref]
+                self._write_store(data)
 
     def rotate_master_key(self, new_master_key: str) -> int:
         """Re-encrypt all secrets using a new Fernet master key without corrupting existing data."""
@@ -155,35 +161,38 @@ class SecretVault:
         except Exception as exc:
             raise SecretVaultError("Invalid new Fernet master key provided for rotation") from exc
 
-        data = self._read_store()
-        payload = json.dumps(data, sort_keys=True).encode("utf-8")
-        re_encrypted = new_fernet.encrypt(payload)
-        _write_atomic_bytes(self.key_file, new_master_key.strip().encode("utf-8"))
-        _write_atomic_bytes(self.store_file, re_encrypted)
-        self._fernet = new_fernet
-        return len(data)
+        with _VAULT_LOCK:
+            data = self._read_store()
+            payload = json.dumps(data, sort_keys=True).encode("utf-8")
+            re_encrypted = new_fernet.encrypt(payload)
+            _write_atomic_bytes(self.key_file, new_master_key.strip().encode("utf-8"))
+            _write_atomic_bytes(self.store_file, re_encrypted)
+            self._fernet = new_fernet
+            return len(data)
 
     def export_backup(self, dest_path: Path) -> Path:
         """Verify vault integrity and write an encrypted backup snapshot."""
-        self._read_store()
-        raw = self.store_file.read_bytes() if self.store_file.exists() else b""
-        _write_atomic_bytes(dest_path, raw)
-        return dest_path
+        with _VAULT_LOCK:
+            self._read_store()
+            raw = self.store_file.read_bytes() if self.store_file.exists() else b""
+            _write_atomic_bytes(dest_path, raw)
+            return dest_path
 
     def restore_backup(self, src_path: Path) -> int:
         """Validate backup decryptability before atomically restoring the vault store."""
         if not src_path.exists():
             raise SecretVaultError(f"SecretVault backup file not found: '{src_path}'")
-        try:
-            raw = src_path.read_bytes()
-            decrypted = self._fernet.decrypt(raw) if raw else b"{}"
-            parsed = json.loads(decrypted.decode("utf-8"))
-        except (OSError, InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise SecretVaultError("Backup file cannot be decrypted or parsed with active master key") from exc
-        if not isinstance(parsed, dict):
-            raise SecretVaultError("Backup file contains unexpected payload structure")
-        _write_atomic_bytes(self.store_file, raw)
-        return len(parsed)
+        with _VAULT_LOCK:
+            try:
+                raw = src_path.read_bytes()
+                decrypted = self._fernet.decrypt(raw) if raw else b"{}"
+                parsed = json.loads(decrypted.decode("utf-8"))
+            except (OSError, InvalidToken, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise SecretVaultError("Backup file cannot be decrypted or parsed with active master key") from exc
+            if not isinstance(parsed, dict):
+                raise SecretVaultError("Backup file contains unexpected payload structure")
+            _write_atomic_bytes(self.store_file, raw)
+            return len(parsed)
 
     def clear_all(self) -> None:
         """Remove all stored secrets."""
@@ -522,12 +531,19 @@ async def require_admin(request: Request) -> None:
         request.state.principal = Principal(subject="admin", role="admin", tenant_id="default", auth_method="token")
         return
 
-    # Scoped RBAC API tokens -> exact role & tenant isolation
-    rbac_match = verify_rbac_token(bearer_token, settings) or verify_rbac_token(header_token, settings)
-    if rbac_match is not None:
-        subj, role, tenant = rbac_match
-        request.state.principal = Principal(subject=subj, role=role, tenant_id=tenant, auth_method="rbac_token")
-        return
+    # Scoped RBAC API tokens -> exact role & tenant isolation (fail loudly if vault unreadable)
+    if bearer_token or header_token:
+        try:
+            rbac_match = verify_rbac_token(bearer_token, settings) or verify_rbac_token(header_token, settings)
+        except SecretVaultError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="SecretVault decryption error during RBAC authentication; verify master key",
+            ) from exc
+        if rbac_match is not None:
+            subj, role, tenant = rbac_match
+            request.state.principal = Principal(subject=subj, role=role, tenant_id=tenant, auth_method="rbac_token")
+            return
 
     # Cookie session -> CSRF origin check + principal extraction
     cookie_principal = extract_session_principal(session_cookie, settings)
