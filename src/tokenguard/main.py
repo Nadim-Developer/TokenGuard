@@ -6,15 +6,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from tokenguard.config.settings import get_settings
 from tokenguard.core.logging import get_logger, setup_logging
 from tokenguard.core.observability import metrics_registry
-from tokenguard.core.security import require_admin
+from tokenguard.core.security import get_current_principal, require_admin, require_role
+from tokenguard.core.virtual_keys import virtual_key_manager
 from tokenguard.hitl.manager import hitl_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import circuit_breaker
@@ -26,7 +28,7 @@ from tokenguard.proxy.middleware import (
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
 )
-from tokenguard.storage.database import close_database, get_engine, init_database
+from tokenguard.storage.database import close_database, get_db, get_engine, init_database
 
 logger = get_logger(__name__)
 
@@ -55,6 +57,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Shutting down TokenGuard")
     hitl_manager.reset_waiters()
     protection_engine.reset_runtime_state()
+    virtual_key_manager.reset_runtime_state()
     circuit_breaker.reset()
     await close_database()
     logger.info("Database connections closed")
@@ -139,6 +142,32 @@ def create_app() -> FastAPI:
                 "correlation_id": getattr(request.state, "correlation_id", None),
             },
         )
+
+    # Unified MCP JSON-RPC 2.0 Aggregator Gateway endpoint (Cursor / Claude Code)
+    _mcp_op_deps = [Depends(require_role("operator"))]
+
+    @app.post("/mcp", dependencies=_mcp_op_deps)
+    async def unified_mcp_gateway(
+        request: Request,
+        session: AsyncSession = Depends(get_db),
+    ) -> JSONResponse:
+        from tokenguard.mcp.gateway import handle_unified_mcp_jsonrpc
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": {"code": -32700, "message": "Invalid JSON"}})
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=400, content={"error": {"code": -32600, "message": "Invalid Request"}})
+        principal = get_current_principal(request)
+        res = await handle_unified_mcp_jsonrpc(
+            session,
+            payload,
+            actor_subject=principal.subject,
+            session_tag=getattr(request.state, "session_tag", None),
+        )
+        await session.commit()
+        return JSONResponse(content=res)
 
     # Include routers (specific prefixes before catch-all proxy router)
     from tokenguard.api.router import router as api_router

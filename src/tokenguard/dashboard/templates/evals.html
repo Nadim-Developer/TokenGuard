@@ -33,7 +33,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
 async function loadEvalRuns() {
     const tbody = document.getElementById('evals-tbody');
     try {

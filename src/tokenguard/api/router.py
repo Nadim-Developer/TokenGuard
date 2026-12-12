@@ -39,6 +39,7 @@ from tokenguard.core.logging import get_logger
 from tokenguard.core.oidc import OIDCError, oidc_client
 from tokenguard.core.onboarding import ensure_mock_provider_seeded
 from tokenguard.core.projects import export_project_bundle, import_project_bundle, parse_project_bundle
+from tokenguard.core.prompts import prompt_manager
 from tokenguard.core.rbac import RoleType, create_rbac_token, delete_rbac_token, list_rbac_tokens, verify_rbac_token
 from tokenguard.core.security import (
     SecretVaultError,
@@ -57,8 +58,10 @@ from tokenguard.core.security import (
     verify_admin_token,
     verify_session_cookie,
 )
+from tokenguard.core.virtual_keys import virtual_key_manager
 from tokenguard.evals.runner import run_eval_manifest
 from tokenguard.hitl.manager import HITLConflictError, HITLExpiredError, HITLOwnershipError, hitl_manager
+from tokenguard.mcp.gateway import build_mcp_client_config
 from tokenguard.mcp.manager import mcp_manager
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import adapter_registry
@@ -83,6 +86,14 @@ from tokenguard.storage.models import (
     Setting,
     TraceRecord,
     UsageEstimate,
+)
+from tokenguard.traces.datasets import (
+    add_trace_score,
+    add_trace_to_dataset,
+    create_dataset,
+    list_datasets,
+    list_trace_scores,
+    run_dataset_evaluation,
 )
 from tokenguard.traces.engine import replay_trace_deterministic, serialize_trace
 
@@ -1843,6 +1854,7 @@ class ToolPolicyUpdateRequest(BaseModel):
     denylist: list[str] = Field(default_factory=list)
     require_approval: list[str] = Field(default_factory=list)
     prompt_injection_action: Literal["off", "warn", "block"] = "warn"
+    pii_guard_mode: Literal["off", "redact", "block"] = "off"
 
 
 @admin_router.get("/governance/tool-policy")
@@ -2006,6 +2018,263 @@ async def api_import_project(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     await session.commit()
     return res
+
+
+# --- Phase 7 (0.4.0): Virtual Keys, Prompt Registry, Trace Scores/Datasets & Unified MCP Config ---
+class VirtualKeyCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    tenant_id: str = Field("default", min_length=1, max_length=100)
+    allowed_models: list[str] = Field(default_factory=list)
+    max_budget_usd: float | None = Field(None, ge=0.0)
+    budget_fallback_model: str | None = Field(None, max_length=120)
+    rpm_limit: int | None = Field(None, ge=1, le=100000)
+    tpm_limit: int | None = Field(None, ge=1, le=10000000)
+    expires_in_days: int | None = Field(None, ge=1, le=3650)
+
+
+class PromptCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    template_text: str = Field(..., min_length=1, max_length=65536)
+    system_text: str | None = Field(None, max_length=32768)
+    label: str | None = Field(None, max_length=60)
+    commit_message: str | None = Field(None, max_length=300)
+
+
+class PromptRenderRequest(BaseModel):
+    label: str | None = Field(None, max_length=60)
+    version: int | None = Field(None, ge=1)
+    variables: dict[str, Any] = Field(default_factory=dict)
+
+
+class TraceScoreCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    value: float = Field(..., ge=-1000.0, le=1000.0)
+    label: str | None = Field(None, max_length=60)
+    comment: str | None = Field(None, max_length=1000)
+
+
+class DatasetCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str | None = Field(None, max_length=500)
+
+
+class TraceToDatasetRequest(BaseModel):
+    dataset_name: str = Field(..., min_length=1, max_length=120)
+    assertions: dict[str, Any] = Field(default_factory=dict)
+
+
+class DatasetRunRequest(BaseModel):
+    target_model: str = Field("tg-mock", min_length=1, max_length=120)
+
+
+@admin_router.get("/virtual-keys")
+async def api_list_virtual_keys(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await virtual_key_manager.list_keys(session)
+
+
+@admin_router.post("/virtual-keys", status_code=201, dependencies=_ADMIN_DEP)
+async def api_create_virtual_key(
+    data: VirtualKeyCreateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    principal = get_current_principal(request)
+    created = await virtual_key_manager.create_key(
+        session,
+        name=data.name,
+        tenant_id=data.tenant_id,
+        allowed_models=data.allowed_models,
+        max_budget_usd=data.max_budget_usd,
+        budget_fallback_model=data.budget_fallback_model,
+        rpm_limit=data.rpm_limit,
+        tpm_limit=data.tpm_limit,
+        expires_in_days=data.expires_in_days,
+    )
+    await record_audit_event(
+        session,
+        event_type="virtual_key",
+        resource_type="virtual_key",
+        resource_id=str(created["id"]),
+        action="create",
+        outcome="created",
+        actor_subject=principal.subject,
+        actor_role=principal.role,
+        tenant_id=data.tenant_id,
+        details={"name": data.name, "key_prefix": created["key_prefix"]},
+    )
+    await session.commit()
+    return created
+
+
+@admin_router.post("/virtual-keys/{key_id}/revoke", dependencies=_ADMIN_DEP)
+async def api_revoke_virtual_key(
+    key_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ok = await virtual_key_manager.revoke_key(session, key_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Virtual key not found")
+    principal = get_current_principal(request)
+    await record_audit_event(
+        session,
+        event_type="virtual_key",
+        resource_type="virtual_key",
+        resource_id=key_id,
+        action="revoke",
+        outcome="revoked",
+        actor_subject=principal.subject,
+        actor_role=principal.role,
+    )
+    await session.commit()
+    return {"id": key_id, "revoked": True}
+
+
+@admin_router.delete("/virtual-keys/{key_id}", status_code=204, dependencies=_ADMIN_DEP)
+async def api_delete_virtual_key(
+    key_id: str,
+    session: AsyncSession = Depends(get_db),
+) -> None:
+    ok = await virtual_key_manager.delete_key(session, key_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Virtual key not found")
+    await session.commit()
+
+
+@admin_router.get("/prompts")
+async def api_list_prompts(
+    name: str | None = Query(None),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    return await prompt_manager.list_prompts(session, name=name)
+
+
+@admin_router.post("/prompts", status_code=201, dependencies=_OP_DEP)
+async def api_create_prompt(
+    data: PromptCreateRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    created = await prompt_manager.create_version(
+        session,
+        name=data.name,
+        template_text=data.template_text,
+        system_text=data.system_text,
+        label=data.label,
+        commit_message=data.commit_message,
+    )
+    await session.commit()
+    return created
+
+
+@admin_router.post("/prompts/{name}/render", dependencies=_OP_DEP)
+async def api_render_prompt(
+    name: str,
+    data: PromptRenderRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        messages, pt = await prompt_manager.render_messages(
+            session,
+            name=name,
+            variables=data.variables,
+            label=data.label,
+            version=data.version,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "name": pt.name,
+        "version": pt.version,
+        "label": pt.label,
+        "messages": messages,
+    }
+
+
+@admin_router.get("/traces/{trace_id}/scores")
+async def api_list_trace_scores(trace_id: str, session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await list_trace_scores(session, trace_id)
+
+
+@admin_router.post("/traces/{trace_id}/scores", status_code=201, dependencies=_OP_DEP)
+async def api_add_trace_score(
+    trace_id: str,
+    data: TraceScoreCreateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    principal = get_current_principal(request)
+    try:
+        sc = await add_trace_score(
+            session,
+            trace_id=trace_id,
+            name=data.name,
+            value=data.value,
+            label=data.label,
+            comment=data.comment,
+            source=principal.subject,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await session.commit()
+    return sc
+
+
+@admin_router.get("/datasets")
+async def api_list_datasets(session: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    return await list_datasets(session)
+
+
+@admin_router.post("/datasets", status_code=201, dependencies=_OP_DEP)
+async def api_create_dataset(
+    data: DatasetCreateRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        ds = await create_dataset(session, name=data.name, description=data.description)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return ds
+
+
+@admin_router.post("/traces/{trace_id}/dataset", status_code=201, dependencies=_OP_DEP)
+async def api_add_trace_to_dataset(
+    trace_id: str,
+    data: TraceToDatasetRequest,
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        added = await add_trace_to_dataset(
+            session,
+            trace_id=trace_id,
+            dataset_name=data.dataset_name,
+            assertions=data.assertions,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await session.commit()
+    return added
+
+
+@admin_router.post("/datasets/{dataset_id}/run", dependencies=_OP_DEP)
+async def api_run_dataset_eval(
+    dataset_id: str,
+    data: DatasetRunRequest | None = Body(default=None),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    req = data or DatasetRunRequest(target_model="tg-mock")
+    try:
+        res = await run_dataset_evaluation(session, dataset_id=dataset_id, target_model=req.target_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await session.commit()
+    return res
+
+
+@admin_router.get("/mcp/client-config")
+async def api_mcp_client_config(request: Request) -> dict[str, Any]:
+    base_url = str(request.base_url).rstrip("/")
+    return build_mcp_client_config(base_url=base_url)
 
 
 router.include_router(admin_router)

@@ -173,11 +173,15 @@ class RequestSizeLimitMiddleware:
         content_length = headers.get(b"content-length")
         if content_length is not None:
             try:
-                if int(content_length) > self.max_size_bytes:
-                    await self._send_413(send)
-                    return
+                parsed_len = int(content_length)
             except ValueError:
-                pass
+                parsed_len = -1
+            if parsed_len < 0:
+                await self._send_json_error(send, 400, {"error": "Invalid Content-Length header"})
+                return
+            if parsed_len > self.max_size_bytes:
+                await self._send_413(send)
+                return
 
         method = scope.get("method", "GET").upper()
         if method in ("POST", "PUT", "PATCH"):
@@ -212,17 +216,12 @@ class RequestSizeLimitMiddleware:
 
         await self.app(scope, receive, send)
 
-    async def _send_413(self, send: Send) -> None:
-        body = json.dumps(
-            {
-                "error": "Request body too large",
-                "max_size_mb": max(1, self.max_size_bytes // (1024 * 1024)),
-            }
-        ).encode("utf-8")
+    async def _send_json_error(self, send: Send, status: int, payload: dict[str, object]) -> None:
+        body = json.dumps(payload).encode("utf-8")
         await send(
             {
                 "type": "http.response.start",
-                "status": 413,
+                "status": status,
                 "headers": [
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode("ascii")),
@@ -230,6 +229,16 @@ class RequestSizeLimitMiddleware:
             }
         )
         await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    async def _send_413(self, send: Send) -> None:
+        await self._send_json_error(
+            send,
+            413,
+            {
+                "error": "Request body too large",
+                "max_size_mb": max(1, self.max_size_bytes // (1024 * 1024)),
+            },
+        )
 
 
 class ConcurrencyLimitMiddleware:

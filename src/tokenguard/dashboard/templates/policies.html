@@ -27,6 +27,14 @@
                         <option value="off">off</option>
                     </select>
                 </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-500 uppercase mb-1">PII / Secrets DLP Guard</label>
+                    <select id="tp-pii-guard" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                        <option value="off">off</option>
+                        <option value="redact">redact</option>
+                        <option value="block">block</option>
+                    </select>
+                </div>
                 <button type="submit" class="btn-primary text-sm">Save Tool Policy</button>
             </form>
         </div>
@@ -73,7 +81,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
 const splitCsv = (v) => v.split(',').map(s => s.trim()).filter(Boolean);
 
 async function loadGovernance() {
@@ -86,6 +94,7 @@ async function loadGovernance() {
     document.getElementById('tp-denylist').value = (tp.denylist || []).join(', ');
     document.getElementById('tp-approval').value = (tp.require_approval || []).join(', ');
     document.getElementById('tp-injection').value = tp.prompt_injection_action || 'warn';
+    document.getElementById('tp-pii-guard').value = tp.pii_guard_mode || 'off';
 
     const qEl = document.getElementById('quotas-list');
     qEl.innerHTML = quotas.length
@@ -114,6 +123,7 @@ document.getElementById('tool-policy-form')?.addEventListener('submit', async (e
             denylist: splitCsv(document.getElementById('tp-denylist').value),
             require_approval: splitCsv(document.getElementById('tp-approval').value),
             prompt_injection_action: document.getElementById('tp-injection').value,
+            pii_guard_mode: document.getElementById('tp-pii-guard').value,
         });
         showToast('Tool permission policy saved', 'success');
         loadGovernance();

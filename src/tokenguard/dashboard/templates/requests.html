@@ -19,8 +19,8 @@
             </select>
             <input type="date" id="start-date" aria-label="Start date" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm">
             <input type="text" id="search-input" aria-label="Search requests" placeholder="Search correlation ID, session, model..." class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white text-sm w-64">
-            <button onclick="loadRequests()" class="btn-secondary">Refresh</button>
-            <button onclick="exportFilteredCsv()" class="btn-secondary">Export CSV</button>
+            <button type="button" id="btn-refresh-requests" class="btn-secondary">Refresh</button>
+            <button type="button" id="btn-export-csv" class="btn-secondary">Export CSV</button>
         </div>
     </div>
 
@@ -47,7 +47,7 @@
         <div class="px-4 py-3 border-t border-gray-200 dark:border-gray-700 flex items-center justify-between">
             <span class="text-sm text-gray-500 dark:text-gray-400" id="requests-count">Showing 0 requests</span>
             <div class="flex gap-2">
-                <button onclick="loadMoreRequests()" class="btn-secondary text-sm" id="load-more-btn">Load More</button>
+                <button type="button" class="btn-secondary text-sm" id="load-more-btn">Load More</button>
             </div>
         </div>
     </div>
@@ -55,7 +55,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     let requestOffset = 0;
     const REQUEST_LIMIT = 50;
     let lastLoadedRequests = [];
@@ -170,7 +170,7 @@
                 </td>
                 <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(r.session_tag || '-')}</td>
                 <td class="px-4 py-3">
-                    <button onclick="showRequestDetail('${escapeHtml(r.correlation_id)}')" class="text-primary-600 hover:text-primary-700 text-sm">Detail</button>
+                    <button type="button" data-request-detail="${escapeHtml(r.correlation_id)}" class="text-primary-600 hover:text-primary-700 text-sm">Detail</button>
                 </td>
             </tr>
         `;
@@ -186,7 +186,7 @@
                 <div class="p-6 max-w-3xl max-h-[80vh] overflow-auto">
                     <div class="flex items-center justify-between mb-4">
                         <h3 class="text-lg font-semibold">Request Detail: ${escapeHtml(correlationId)}</h3>
-                        <button onclick="closeModal(this.closest('.fixed'))" class="text-gray-500 hover:text-gray-700"><i class="fas fa-times text-xl"></i></button>
+                        <button type="button" data-close-modal="true" class="text-gray-500 hover:text-gray-700"><i class="fas fa-times text-xl"></i></button>
                     </div>
                     <div class="grid grid-cols-2 gap-4 text-sm">
                         <div><span class="text-gray-500">Status:</span> <span class="font-medium">${escapeHtml(req.status)}</span></div>
@@ -216,6 +216,14 @@
 
     ['status-filter', 'model-filter', 'start-date'].forEach(id => {
         document.getElementById(id).addEventListener('change', () => loadRequests());
+    });
+
+    document.getElementById('btn-refresh-requests')?.addEventListener('click', () => loadRequests());
+    document.getElementById('btn-export-csv')?.addEventListener('click', exportFilteredCsv);
+    document.getElementById('load-more-btn')?.addEventListener('click', loadMoreRequests);
+    document.getElementById('requests-table')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-request-detail]');
+        if (btn) showRequestDetail(btn.getAttribute('data-request-detail'));
     });
 
     loadModelFilter();

@@ -1,4 +1,4 @@
-# TokenGuard API Reference (`v0.3.0`)
+# TokenGuard API Reference (`v0.4.0`)
 
 All management endpoints under `/api/v1/*` require authentication unless noted otherwise.
 
@@ -27,7 +27,7 @@ TokenGuard distinguishes three roles:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Basic liveness JSON (`{"status":"healthy","service":"tokenguard","version":"0.3.0"}`). |
+| `GET` | `/health` | Basic liveness JSON (`{"status":"healthy","service":"tokenguard","version":"0.4.0"}`). |
 | `GET` | `/health/live` | Fast process liveness indicator. |
 | `GET` | `/health/ready` | Database readiness check running `SELECT 1`; returns `200` when ready or `503` if SQLite connectivity fails. |
 | `GET` | `/metrics` | Prometheus text exposition metrics (`tokenguard_requests_total`, `tokenguard_request_duration_seconds`, `tokenguard_tokens_total`, `tokenguard_cost_usd_total`, `tokenguard_cache_hits_total`, `tokenguard_provider_retries_total`, `tokenguard_protected_requests_total`, `tokenguard_provider_healthy`). |
@@ -115,9 +115,17 @@ TokenGuard distinguishes three roles:
 - `GET /api/v1/evals`, `GET /api/v1/evals/{run_id}`, `POST /api/v1/evals/run` *(operator+)* — List stored eval runs or run a manifest suite cleanly.
 
 ### Tool Permissions, Audit Trail, MCP & Project Bundles
-- `GET /api/v1/governance/tool-policy`, `PUT /api/v1/governance/tool-policy` *(admin)* — Manage tool `allowlist`, `denylist`, `require_approval`, and `prompt_injection_action` (`off`|`warn`|`block`).
+- `GET /api/v1/governance/tool-policy`, `PUT /api/v1/governance/tool-policy` *(admin)* — Manage tool `allowlist`, `denylist`, `require_approval`, `prompt_injection_action` (`off`|`warn`|`block`), and `pii_guard_mode` (`off`|`redact`|`block`).
 - `GET /api/v1/audit-events` — Query immutable redacted governance & MCP audit events (`event_type`, `tenant_id`, `limit`).
 - `GET /api/v1/mcp/servers`, `POST /api/v1/mcp/servers` *(admin)*, `DELETE /api/v1/mcp/servers/{id}` *(admin)* — Manage stdio/HTTP MCP servers.
 - `POST /api/v1/mcp/servers/{id}/discover` *(operator+)* — Checks MCP protocol compatibility and discovers tools.
-- `POST /api/v1/mcp/servers/{id}/call` *(operator+)* — Executes governed MCP tool call (enforces tool policy, HITL approval, trace span, and audit log).
+- `POST /api/v1/mcp/servers/{id}/call` *(operator+)* — Executes governed MCP tool call (enforces tool policy, HITL approval, DLP output sanitization, trace span, and audit log).
+- `POST /mcp` *(operator+)* — Unified MCP JSON-RPC 2.0 gateway endpoint (`initialize`, curated `tools/list`, governed `tools/call` across `{server}__{tool}`).
+- `GET /api/v1/mcp/client-config` — Generates `.mcp.json` snippet for Cursor / Claude Code.
 - `GET /api/v1/projects/export` *(admin)*, `POST /api/v1/projects/import` *(admin)* — Export/import secret-free portable `tokenguard.project/v1` YAML/JSON bundles.
+
+### Virtual Keys, Prompt Registry, Trace Scores & Golden Datasets *(v0.4.0)*
+- `GET /api/v1/virtual-keys`, `POST /api/v1/virtual-keys` *(admin)*, `POST /api/v1/virtual-keys/{id}/revoke` *(admin)*, `DELETE /api/v1/virtual-keys/{id}` *(admin)* — Issue SHA-256-hashed `tg-vk-...` proxy keys with model allowlists, RPM/TPM caps, USD budget limits, and `budget_fallback_model` auto-downgrade.
+- `GET /api/v1/prompts`, `POST /api/v1/prompts` *(operator+)*, `POST /api/v1/prompts/{name}/render` *(operator+)* — Versioned prompts (`v1`, `v2`, ...) with mutable release labels (`production`), safe `{{var}}` rendering, and native `tokenguard_prompt` support in `/v1/chat/completions`.
+- `GET /api/v1/traces/{trace_id}/scores`, `POST /api/v1/traces/{trace_id}/scores` *(operator+)* — Record and query feedback scores (`value`, `label`, `comment`) per trace.
+- `GET /api/v1/datasets`, `POST /api/v1/datasets` *(operator+)*, `POST /api/v1/traces/{trace_id}/dataset` *(operator+)*, `POST /api/v1/datasets/{dataset_id}/run` *(operator+)* — Curate golden datasets from live traces and execute offline or gateway evaluations.

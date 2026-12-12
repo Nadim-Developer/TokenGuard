@@ -528,3 +528,92 @@ class MCPServer(Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class VirtualKey(Base):
+    """Scoped virtual proxy API key with spend cap, RPM/TPM limits, allowed models & fallback."""
+
+    __tablename__ = "virtual_keys"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    key_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), default="default", nullable=False, index=True)
+    allowed_models: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    max_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 6), nullable=True)
+    spend_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=0, nullable=False)
+    budget_fallback_model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    rpm_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tpm_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    key_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class PromptTemplate(Base):
+    """Versioned prompt template with release labels and {{variable}} substitution."""
+
+    __tablename__ = "prompt_templates"
+    __table_args__ = (UniqueConstraint("name", "version", name="uq_prompt_name_version"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    label: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    system_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    template_text: Mapped[str] = mapped_column(Text, nullable=False)
+    variables: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    commit_message: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class TraceScore(Base):
+    """User feedback or automated evaluation score attached to a trace."""
+
+    __tablename__ = "trace_scores"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    trace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("traces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    value: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    label: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(30), default="user", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Dataset(Base):
+    """Golden evaluation dataset curated from traces or uploaded test cases."""
+
+    __tablename__ = "datasets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    items: Mapped[list[DatasetItem]] = relationship(
+        "DatasetItem", back_populates="dataset", cascade="all, delete-orphan"
+    )
+
+
+class DatasetItem(Base):
+    """Individual golden test item inside a Dataset."""
+
+    __tablename__ = "dataset_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    dataset_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_trace_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    input_messages: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    expected_output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    assertions: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    dataset: Mapped[Dataset] = relationship("Dataset", back_populates="items")

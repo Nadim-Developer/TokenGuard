@@ -27,7 +27,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
 document.getElementById('btn-export-project')?.addEventListener('click', async () => {
     try {
         const bundle = await apiGet('/projects/export');

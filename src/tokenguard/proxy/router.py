@@ -26,9 +26,12 @@ from tokenguard.core.audit import record_audit_event
 from tokenguard.core.context import get_request_context
 from tokenguard.core.logging import get_logger
 from tokenguard.core.observability import metrics_registry, start_trace_span
+from tokenguard.core.prompts import prompt_manager
 from tokenguard.core.security import SecretVaultError, hash_auth_scope, redact_secret_text, sanitize_log_text
+from tokenguard.core.virtual_keys import virtual_key_manager
 from tokenguard.hitl.manager import hitl_manager
 from tokenguard.optimization.engine import estimate_tokens, optimization_engine
+from tokenguard.protection.dlp import apply_dlp_to_request
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import ProviderRequest, UpstreamInvalidResponseError, adapter_registry
 from tokenguard.providers.openai_compatible import CustomOpenAIAdapter  # noqa: F401 - ensures registry init
@@ -278,8 +281,9 @@ async def proxy_request(
         headers["authorization"] = authorization
     headers_lower = {k.lower(): v for k, v in headers.items()}
 
-    # Parse request body safely
+    # Parse request body safely + basic structural validation
     body: dict[str, Any] | None = None
+    prompt_meta: dict[str, Any] | None = None
     if request.method in ("POST", "PUT", "PATCH"):
         raw_body = await request.body()
         if raw_body:
@@ -292,6 +296,38 @@ async def proxy_request(
                     status_code=400,
                     media_type="application/json",
                 )
+        if body is not None:
+            if "messages" in body and not isinstance(body["messages"], list):
+                return Response(
+                    content=json.dumps({"error": {"message": "'messages' must be a JSON array"}}),
+                    status_code=400,
+                    media_type="application/json",
+                )
+            if "tools" in body and body["tools"] is not None and not isinstance(body["tools"], list):
+                return Response(
+                    content=json.dumps({"error": {"message": "'tools' must be a JSON array"}}),
+                    status_code=400,
+                    media_type="application/json",
+                )
+            if isinstance(body.get("tokenguard_prompt"), dict):
+                pref = body.pop("tokenguard_prompt")
+                try:
+                    rendered_msgs, pt_obj = await prompt_manager.render_messages(
+                        session,
+                        name=str(pref.get("name", "")),
+                        variables=pref.get("variables") if isinstance(pref.get("variables"), dict) else {},
+                        label=pref.get("label"),
+                        version=pref.get("version"),
+                    )
+                    existing_msgs = list(body.get("messages") or [])
+                    body["messages"] = rendered_msgs + existing_msgs
+                    prompt_meta = {"name": pt_obj.name, "version": pt_obj.version, "label": pt_obj.label}
+                except ValueError as exc:
+                    return Response(
+                        content=json.dumps({"error": {"message": str(exc), "type": "prompt_error"}}),
+                        status_code=400,
+                        media_type="application/json",
+                    )
 
     requested_model = body.get("model") if body else None
     ctx.requested_model = requested_model
@@ -346,10 +382,72 @@ async def proxy_request(
         tenant_id=sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64),
     )
     tenant_id = sanitize_log_text(headers_lower.get("x-tenant-id"), max_len=64) or "default"
+    est_tokens = estimate_tokens(body, requested_model)
+
+    # 0. Virtual Proxy API Key authentication, RPM/TPM limits, allowlists & budget fallback
+    vk_check = await virtual_key_manager.authenticate_proxy_request(session, authorization, requested_model, est_tokens)
+    if vk_check.is_virtual_key:
+        for hdr_key in list(headers.keys()):
+            if hdr_key.lower() == "authorization":
+                headers.pop(hdr_key, None)
+        if not vk_check.allowed:
+            request_record.status = RequestStatus.BLOCKED
+            request_record.error_code = vk_check.error_code or "VIRTUAL_KEY_BLOCKED"
+            request_record.error_message = vk_check.reason
+            request_record.completed_at = datetime.now(UTC)
+            request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+            await record_trace(
+                session=session,
+                correlation_id=ctx.correlation_id,
+                session_tag=ctx.session_tag,
+                agent_tag=ctx.agent_tag,
+                tenant_id=vk_check.tenant_id or tenant_id,
+                request_method=request.method,
+                request_path=full_path,
+                requested_model=requested_model,
+                selected_model=requested_model,
+                provider_name=None,
+                routing_decision="blocked",
+                status="blocked",
+                status_code=vk_check.status_code,
+                latency_ms=request_record.latency_ms or 0,
+                prompt_tokens=est_tokens,
+                completion_tokens=0,
+                total_tokens=est_tokens,
+                estimated_cost_usd=Decimal("0"),
+                request_body=body,
+                response_body={"error": vk_check.reason},
+                spans_data=_build_trace_spans(
+                    latency_ms=request_record.latency_ms or 0,
+                    protection_signal=vk_check.error_code or "virtual_key",
+                    status="blocked",
+                ),
+                capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
+            )
+            await session.commit()
+            return Response(
+                content=json.dumps(
+                    {"error": {"message": vk_check.reason, "type": "auth_error", "code": vk_check.error_code}}
+                ),
+                status_code=vk_check.status_code,
+                media_type="application/json",
+            )
+        if vk_check.tenant_id:
+            tenant_id = vk_check.tenant_id
+        if vk_check.budget_fallback_applied and vk_check.effective_model:
+            requested_model = vk_check.effective_model
+            request_record.requested_model = requested_model
+            request_record.selected_model = requested_model
+            if body is not None:
+                body["model"] = requested_model
+
     req_meta = dict(request_record.request_metadata or {})
     req_meta["tenant_id"] = tenant_id
+    if vk_check.key_id:
+        req_meta["virtual_key_id"] = vk_check.key_id
+    if prompt_meta:
+        req_meta["prompt"] = prompt_meta
     request_record.request_metadata = req_meta
-    est_tokens = estimate_tokens(body, requested_model)
 
     # 1. Agent Protection Engine + Scoped Budget Quotas
     quota_eval = await alert_manager.evaluate_quotas(
@@ -533,11 +631,83 @@ async def proxy_request(
                     media_type="application/json",
                 )
 
-    # 2. Opt-in Optimization Engine
+    # 2. Opt-in Optimization Engine + Pre-Upstream PII/Secret DLP Guardrails
     request_record.status = RequestStatus.OPTIMIZING
     opt_body, opt_applied, opt_details = optimization_engine.optimize(body, headers, requested_model)
     request_record.optimization_applied = opt_applied
     request_record.optimization_details = opt_details
+
+    dlp_hdr = headers_lower.get("x-tokenguard-dlp")
+    if dlp_hdr in ("off", "redact", "block"):
+        dlp_mode = dlp_hdr
+    else:
+        tp_cfg = await protection_engine.get_tool_policy(session)
+        dlp_mode = str(tp_cfg.get("pii_guard_mode") or "off")
+    dlp_res = apply_dlp_to_request(opt_body, dlp_mode)
+    if dlp_res.blocked:
+        request_record.protection_triggered = True
+        request_record.protection_action = ProtectionAction.BLOCK
+        request_record.status = RequestStatus.BLOCKED
+        request_record.error_code = "DLP_BLOCKED"
+        request_record.error_message = f"Request blocked by PII/Secret DLP guardrail: {dlp_res.findings}"
+        request_record.completed_at = datetime.now(UTC)
+        request_record.latency_ms = int((time.perf_counter() - start_time) * 1000)
+        await record_audit_event(
+            session,
+            event_type="dlp_guardrail",
+            resource_type="proxy_request",
+            resource_id=request_record.id,
+            action="block",
+            outcome="denied",
+            actor_subject=ctx.agent_tag or "agent",
+            tenant_id=tenant_id,
+            details={"findings": dlp_res.findings},
+        )
+        await record_trace(
+            session=session,
+            correlation_id=ctx.correlation_id,
+            session_tag=ctx.session_tag,
+            agent_tag=ctx.agent_tag,
+            tenant_id=tenant_id,
+            request_method=request.method,
+            request_path=full_path,
+            requested_model=requested_model,
+            selected_model=requested_model,
+            provider_name=None,
+            routing_decision="blocked",
+            status="blocked",
+            status_code=403,
+            latency_ms=request_record.latency_ms or 0,
+            prompt_tokens=est_tokens,
+            completion_tokens=0,
+            total_tokens=est_tokens,
+            estimated_cost_usd=Decimal("0"),
+            request_body=body,
+            response_body={"error": request_record.error_message},
+            spans_data=_build_trace_spans(
+                latency_ms=request_record.latency_ms or 0,
+                protection_signal="dlp_blocked",
+                status="blocked",
+            ),
+            capture_content_header=(headers_lower.get("x-tokenguard-capture-content") == "true"),
+        )
+        await session.commit()
+        return Response(
+            content=json.dumps(
+                {
+                    "error": {
+                        "message": request_record.error_message,
+                        "type": "protection_error",
+                        "code": "dlp_blocked",
+                        "findings": dlp_res.findings,
+                    }
+                }
+            ),
+            status_code=403,
+            media_type="application/json",
+        )
+    if dlp_res.redacted and dlp_res.sanitized_body is not None:
+        opt_body = dlp_res.sanitized_body
 
     # 3. Exact-First Isolated Cache Engine
     cacheable = cache_engine.is_cacheable(request.method, opt_body, headers)
@@ -1036,6 +1206,8 @@ async def proxy_request(
                     observed_cost_usd=observed_cost,
                 )
                 request_record.estimated_cost_usd = cost
+                if vk_check.key_id:
+                    await virtual_key_manager.record_spend(session, vk_check.key_id, cost)
                 request_record.response_metadata = {
                     "usage_quality": usage_quality,
                     "provider_reported_cost": observed_cost is not None,
@@ -1128,6 +1300,12 @@ async def proxy_request(
             resp_headers = dict(provider_response.headers)
             if cacheable:
                 resp_headers["X-TokenGuard-Cache"] = "MISS"
+            if vk_check.budget_fallback_applied and requested_model:
+                resp_headers["X-TokenGuard-Budget-Fallback"] = str(requested_model)
+            if prompt_meta:
+                resp_headers["X-TokenGuard-Prompt-Version"] = f"{prompt_meta['name']}@v{prompt_meta['version']}"
+            if dlp_res.redacted:
+                resp_headers["X-TokenGuard-DLP-Redacted"] = "true"
             return Response(
                 content=json.dumps(provider_response.body) if provider_response.body is not None else "",
                 status_code=provider_response.status_code,

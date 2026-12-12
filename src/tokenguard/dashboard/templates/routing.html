@@ -5,7 +5,7 @@
 <div class="space-y-6">
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Routing Policies</h2>
-        <button onclick="showCreatePolicyModal()" class="btn-primary">
+        <button type="button" id="btn-create-policy" class="btn-primary">
             <i class="fas fa-plus mr-2"></i>Create Policy
         </button>
     </div>
@@ -32,7 +32,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     async function loadPolicies() {
         try {
             const policies = await apiGet('/routing-policies');
@@ -58,14 +58,14 @@
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${escapeHtml(p.priority)}</td>
                 <td class="px-4 py-3">
                     <label class="relative inline-flex items-center cursor-pointer">
-                        <input type="checkbox" class="sr-only peer" ${p.enabled ? 'checked' : ''} onchange="togglePolicy('${escapeHtml(p.id)}', this.checked)">
+                        <input type="checkbox" data-policy-toggle="${escapeHtml(p.id)}" class="sr-only peer" ${p.enabled ? 'checked' : ''}>
                         <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
                     </label>
                 </td>
                 <td class="px-4 py-3">
                     <div class="flex items-center gap-2">
-                        <button onclick="editPolicy('${escapeHtml(p.id)}')" class="text-gray-600 hover:text-gray-700 text-sm">Edit</button>
-                        <button onclick="deletePolicy('${escapeHtml(p.id)}')" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
+                        <button type="button" data-policy-edit="${escapeHtml(p.id)}" class="text-gray-600 hover:text-gray-700 text-sm">Edit</button>
+                        <button type="button" data-policy-delete="${escapeHtml(p.id)}" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
                     </div>
                 </td>
             </tr>
@@ -102,7 +102,7 @@
                         <label for="policy-enabled" class="text-sm">Enabled</label>
                     </div>
                     <div class="flex justify-end gap-3 pt-4">
-                        <button type="button" onclick="closeModal(this.closest('.fixed'))" class="btn-secondary">Cancel</button>
+                        <button type="button" data-close-modal="true" class="btn-secondary">Cancel</button>
                         <button type="submit" class="btn-primary">Create</button>
                     </div>
                 </form>

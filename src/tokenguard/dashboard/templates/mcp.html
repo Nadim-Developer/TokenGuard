@@ -14,6 +14,11 @@
             <input type="text" id="mcp-endpoint" required placeholder="http://127.0.0.1:8098/mcp or python starter_mcp_server.py --stdio" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
             <button type="submit" class="btn-primary text-sm">Register MCP</button>
         </form>
+        <div class="pt-2 border-t border-gray-200 dark:border-gray-700 flex items-center justify-between">
+            <p class="text-xs text-gray-500">Unified MCP Gateway Endpoint: <code>POST /mcp</code> (Cursor / Claude Code compatible)</p>
+            <button type="button" id="btn-load-mcp-config" class="btn-secondary text-xs">Show .mcp.json Snippet</button>
+        </div>
+        <pre id="mcp-client-config-out" class="hidden bg-gray-100 dark:bg-gray-900 p-3 rounded text-xs overflow-auto"></pre>
     </div>
 
     <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-x-auto">
@@ -36,7 +41,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
 async function loadMcpServers() {
     const tbody = document.getElementById('mcp-tbody');
     try {
@@ -87,6 +92,17 @@ document.getElementById('mcp-register-form')?.addEventListener('submit', async (
         loadMcpServers();
     } catch (err) {
         showToast('Failed to register MCP server: ' + err.message, 'error');
+    }
+});
+
+document.getElementById('btn-load-mcp-config')?.addEventListener('click', async () => {
+    try {
+        const cfg = await apiGet('/mcp/client-config');
+        const pre = document.getElementById('mcp-client-config-out');
+        pre.textContent = JSON.stringify(cfg, null, 2);
+        pre.classList.remove('hidden');
+    } catch (err) {
+        showToast('Failed to load MCP client config: ' + err.message, 'error');
     }
 });
 

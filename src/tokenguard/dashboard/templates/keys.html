@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% set title = "Virtual Proxy Keys" %}
+
+{% block content %}
+<div class="space-y-6">
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow p-6 space-y-4">
+        <div class="flex items-center justify-between">
+            <div>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Issue Scoped Virtual Proxy Key</h2>
+                <p class="text-xs text-gray-500 dark:text-gray-400">Clients pass <code>Authorization: Bearer tg-vk-...</code> while real provider API keys stay in SecretVault.</p>
+            </div>
+        </div>
+        <form id="vk-create-form" class="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <input type="text" id="vk-name" required placeholder="Key name (e.g. cursor-dev)" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <input type="text" id="vk-tenant" value="default" placeholder="Tenant ID" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <input type="text" id="vk-models" placeholder="Allowed models CSV (empty=all)" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <input type="number" step="0.01" id="vk-budget" placeholder="Hard budget USD (optional)" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <input type="text" id="vk-fallback" placeholder="Budget fallback model (optional)" class="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            <div class="flex gap-2">
+                <input type="number" id="vk-rpm" placeholder="RPM" class="w-1/2 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+                <input type="number" id="vk-tpm" placeholder="TPM" class="w-1/2 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-sm">
+            </div>
+            <div class="md:col-span-3">
+                <button type="submit" class="btn-primary text-sm">Create Virtual Key</button>
+            </div>
+        </form>
+        <div id="vk-secret-banner" class="hidden p-4 rounded bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-300 dark:border-emerald-700 text-sm space-y-1">
+            <div class="font-semibold text-emerald-800 dark:text-emerald-200">Copy this Virtual Key now (shown once only):</div>
+            <pre id="vk-secret-value" class="font-mono text-xs break-all select-all text-emerald-900 dark:text-emerald-100"></pre>
+        </div>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg shadow overflow-x-auto">
+        <table class="w-full">
+            <thead class="bg-gray-50 dark:bg-gray-700">
+                <tr>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Name</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Prefix</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Tenant</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Spend / Cap</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">RPM / TPM</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Status</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Actions</th>
+                </tr>
+            </thead>
+            <tbody id="vk-tbody" class="divide-y divide-gray-200 dark:divide-gray-700">
+                <tr><td colspan="7" class="px-4 py-8 text-center text-gray-500">Loading virtual keys...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ request.state.csp_nonce | default('') }}">
+async function loadVirtualKeys() {
+    const tbody = document.getElementById('vk-tbody');
+    try {
+        const keys = await apiGet('/virtual-keys');
+        if (!keys.length) {
+            tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-8 text-center text-gray-500">No virtual keys created yet.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = keys.map(k => `
+            <tr class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                <td class="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">${escapeHtml(k.name)}</td>
+                <td class="px-4 py-3 text-xs font-mono text-gray-500">${escapeHtml(k.key_prefix)}</td>
+                <td class="px-4 py-3 text-xs">${escapeHtml(k.tenant_id)}</td>
+                <td class="px-4 py-3 text-xs font-mono">${formatCurrency(k.spend_usd || 0)} / ${k.max_budget_usd != null ? formatCurrency(k.max_budget_usd) : 'unlimited'}${k.budget_fallback_model ? ' &rarr; ' + escapeHtml(k.budget_fallback_model) : ''}</td>
+                <td class="px-4 py-3 text-xs font-mono">${escapeHtml(k.rpm_limit ?? '-')} / ${escapeHtml(k.tpm_limit ?? '-')}</td>
+                <td class="px-4 py-3 text-xs"><span class="px-2 py-0.5 rounded-full ${k.enabled ? 'bg-green-100 text-green-800' : 'bg-gray-200 text-gray-700'}">${k.enabled ? 'active' : 'revoked'}</span></td>
+                <td class="px-4 py-3 text-sm flex gap-2">
+                    ${k.enabled ? `<button type="button" data-vk-revoke="${escapeHtml(k.id)}" class="text-yellow-600 hover:underline">Revoke</button>` : ''}
+                    <button type="button" data-vk-delete="${escapeHtml(k.id)}" class="text-red-600 hover:underline">Delete</button>
+                </td>
+            </tr>
+        `).join('');
+    } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-8 text-center text-red-500">Failed to load virtual keys</td></tr>';
+    }
+}
+
+document.getElementById('vk-tbody')?.addEventListener('click', async (e) => {
+    const revBtn = e.target.closest('[data-vk-revoke]');
+    if (revBtn) {
+        await apiPost(`/virtual-keys/${encodeURIComponent(revBtn.getAttribute('data-vk-revoke'))}/revoke`, {});
+        showToast('Virtual key revoked', 'warning');
+        loadVirtualKeys();
+        return;
+    }
+    const delBtn = e.target.closest('[data-vk-delete]');
+    if (delBtn) {
+        await apiDelete(`/virtual-keys/${encodeURIComponent(delBtn.getAttribute('data-vk-delete'))}`);
+        showToast('Virtual key deleted', 'success');
+        loadVirtualKeys();
+    }
+});
+
+document.getElementById('vk-create-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const modelsRaw = document.getElementById('vk-models').value.trim();
+    const budget = document.getElementById('vk-budget').value;
+    const rpm = document.getElementById('vk-rpm').value;
+    const tpm = document.getElementById('vk-tpm').value;
+    try {
+        const res = await apiPost('/virtual-keys', {
+            name: document.getElementById('vk-name').value.trim(),
+            tenant_id: document.getElementById('vk-tenant').value.trim() || 'default',
+            allowed_models: modelsRaw ? modelsRaw.split(',').map(s => s.trim()).filter(Boolean) : [],
+            max_budget_usd: budget ? parseFloat(budget) : null,
+            budget_fallback_model: document.getElementById('vk-fallback').value.trim() || null,
+            rpm_limit: rpm ? parseInt(rpm, 10) : null,
+            tpm_limit: tpm ? parseInt(tpm, 10) : null,
+        });
+        document.getElementById('vk-secret-value').textContent = res.key;
+        document.getElementById('vk-secret-banner').classList.remove('hidden');
+        showToast('Virtual key created', 'success');
+        loadVirtualKeys();
+    } catch (err) {
+        showToast('Failed to create key: ' + err.message, 'error');
+    }
+});
+
+loadVirtualKeys();
+</script>
+{% endblock %}

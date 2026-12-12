@@ -6,10 +6,10 @@
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Logs & Diagnostics</h2>
         <div class="flex gap-2">
-            <button onclick="refreshLogs()" class="btn-secondary">
+            <button type="button" id="btn-refresh-logs" class="btn-secondary">
                 <i class="fas fa-sync mr-2"></i>Refresh
             </button>
-            <button onclick="downloadLogs()" class="btn-primary">
+            <button type="button" id="btn-download-logs" class="btn-primary">
                 <i class="fas fa-download mr-2"></i>Download
             </button>
         </div>
@@ -94,7 +94,7 @@ Loading logs...
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     let logPollInterval = null;
 
     async function refreshLogs() {
@@ -181,6 +181,8 @@ Loading logs...
         }
     }
 
+    document.getElementById('btn-refresh-logs')?.addEventListener('click', refreshLogs);
+    document.getElementById('btn-download-logs')?.addEventListener('click', downloadLogs);
     document.getElementById('auto-refresh').addEventListener('change', startAutoRefresh);
     document.getElementById('log-level-filter').addEventListener('change', refreshLogs);
     document.getElementById('log-lines-filter').addEventListener('change', refreshLogs);

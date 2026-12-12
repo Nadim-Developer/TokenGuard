@@ -6,7 +6,7 @@
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Cache Management</h2>
         <div class="flex gap-2">
-            <button onclick="clearCache()" class="btn-danger">
+            <button type="button" id="btn-clear-cache" class="btn-danger">
                 <i class="fas fa-trash mr-2"></i>Clear All Cache
             </button>
         </div>
@@ -71,7 +71,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     async function loadCache() {
         try {
             const [stats, entries] = await Promise.all([
@@ -112,7 +112,7 @@
                 <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${escapeHtml(timeAgo(e.created_at))}</td>
                 <td class="px-4 py-3 text-sm text-gray-500 dark:text-gray-400">${e.expires_at ? escapeHtml(timeAgo(e.expires_at)) : 'Never'}</td>
                 <td class="px-4 py-3">
-                    <button onclick="invalidateCacheEntry('${escapeHtml(e.key_hash)}')" class="text-red-600 hover:text-red-700 text-sm">Invalidate</button>
+                    <button type="button" data-cache-invalidate="${escapeHtml(e.key_hash)}" class="text-red-600 hover:text-red-700 text-sm">Invalidate</button>
                 </td>
             </tr>
         `).join('');
@@ -139,6 +139,11 @@
         }
     }
 
+    document.getElementById('btn-clear-cache')?.addEventListener('click', clearCache);
+    document.getElementById('cache-entries')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-cache-invalidate]');
+        if (btn) invalidateCacheEntry(btn.getAttribute('data-cache-invalidate'));
+    });
     document.getElementById('cache-search').addEventListener('keypress', (e) => {
         if (e.key === 'Enter') loadCache();
     });

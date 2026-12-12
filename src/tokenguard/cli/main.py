@@ -526,5 +526,189 @@ def project_import(manifest_path: str) -> None:
     click.echo(json.dumps(asyncio.run(_imp()), indent=2))
 
 
+@cli.group()
+def keys() -> None:
+    """Manage scoped Virtual Proxy API Keys (tg-vk-...)."""
+
+
+@keys.command("create")
+@click.argument("name")
+@click.option("--tenant", default="default", show_default=True)
+@click.option("--model", "allowed_models", multiple=True, help="Allowed model name (repeatable)")
+@click.option("--budget", type=float, default=None, help="Hard USD budget cap")
+@click.option("--fallback-model", default=None, help="Downgrade model when budget cap is reached")
+@click.option("--rpm", type=int, default=None, help="Requests per minute limit")
+@click.option("--tpm", type=int, default=None, help="Tokens per minute limit")
+def keys_create(
+    name: str,
+    tenant: str,
+    allowed_models: tuple[str, ...],
+    budget: float | None,
+    fallback_model: str | None,
+    rpm: int | None,
+    tpm: int | None,
+) -> None:
+    """Create a virtual proxy key and display it once."""
+    import asyncio
+    import json
+
+    from tokenguard.core.virtual_keys import virtual_key_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _run() -> dict[str, object]:
+        await init_database()
+        async with get_session() as session:
+            res = await virtual_key_manager.create_key(
+                session,
+                name=name,
+                tenant_id=tenant,
+                allowed_models=list(allowed_models),
+                max_budget_usd=budget,
+                budget_fallback_model=fallback_model,
+                rpm_limit=rpm,
+                tpm_limit=tpm,
+            )
+            await session.commit()
+            return res
+
+    click.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@keys.command("list")
+def keys_list() -> None:
+    """List virtual proxy keys (hashes are never shown)."""
+    import asyncio
+    import json
+
+    from tokenguard.core.virtual_keys import virtual_key_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _run() -> list[dict[str, object]]:
+        await init_database()
+        async with get_session() as session:
+            return await virtual_key_manager.list_keys(session)
+
+    click.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@keys.command("revoke")
+@click.argument("key_id")
+def keys_revoke(key_id: str) -> None:
+    """Revoke a virtual proxy key by ID."""
+    import asyncio
+
+    from tokenguard.core.virtual_keys import virtual_key_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _run() -> bool:
+        await init_database()
+        async with get_session() as session:
+            ok = await virtual_key_manager.revoke_key(session, key_id)
+            if ok:
+                await session.commit()
+            return ok
+
+    if not asyncio.run(_run()):
+        raise click.ClickException(f"Virtual key '{key_id}' not found")
+    click.echo(f"Revoked virtual key {key_id}")
+
+
+@cli.group()
+def prompts() -> None:
+    """Manage versioned prompt templates and release labels."""
+
+
+@prompts.command("create")
+@click.argument("name")
+@click.option("--template", "template_text", required=True, help="User prompt template with {{vars}}")
+@click.option("--system", "system_text", default=None, help="Optional system prompt template")
+@click.option("--label", default=None, help="Release label (e.g. production)")
+@click.option("--message", "commit_message", default=None, help="Version note")
+def prompts_create(
+    name: str,
+    template_text: str,
+    system_text: str | None,
+    label: str | None,
+    commit_message: str | None,
+) -> None:
+    """Publish a new version of a named prompt."""
+    import asyncio
+    import json
+
+    from tokenguard.core.prompts import prompt_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _run() -> dict[str, object]:
+        await init_database()
+        async with get_session() as session:
+            res = await prompt_manager.create_version(
+                session,
+                name=name,
+                template_text=template_text,
+                system_text=system_text,
+                label=label,
+                commit_message=commit_message,
+            )
+            await session.commit()
+            return res
+
+    click.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@prompts.command("list")
+@click.option("--name", default=None, help="Filter by prompt name")
+def prompts_list(name: str | None) -> None:
+    """List saved prompt versions."""
+    import asyncio
+    import json
+
+    from tokenguard.core.prompts import prompt_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    async def _run() -> list[dict[str, object]]:
+        await init_database()
+        async with get_session() as session:
+            return await prompt_manager.list_prompts(session, name=name)
+
+    click.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@prompts.command("render")
+@click.argument("name")
+@click.option("--label", default=None)
+@click.option("--version", type=int, default=None)
+@click.option("--vars", "vars_json", default="{}", show_default=True, help="JSON object of template variables")
+def prompts_render(name: str, label: str | None, version: int | None, vars_json: str) -> None:
+    """Render a prompt version or label into OpenAI messages."""
+    import asyncio
+    import json
+
+    from tokenguard.core.prompts import prompt_manager
+    from tokenguard.storage.database import get_session, init_database
+
+    try:
+        variables = json.loads(vars_json)
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(f"Invalid --vars JSON: {exc}") from exc
+
+    async def _run() -> dict[str, object]:
+        await init_database()
+        async with get_session() as session:
+            msgs, pt = await prompt_manager.render_messages(
+                session,
+                name=name,
+                variables=variables,
+                label=label,
+                version=version,
+            )
+            return {"name": pt.name, "version": pt.version, "label": pt.label, "messages": msgs}
+
+    try:
+        out = asyncio.run(_run())
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(out, indent=2))
+
+
 if __name__ == "__main__":
     cli()

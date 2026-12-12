@@ -5,7 +5,7 @@
 <div class="space-y-6">
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold text-gray-900 dark:text-white">Agent Protection</h2>
-        <button onclick="showCreateRuleModal()" class="btn-primary">
+        <button type="button" id="btn-create-rule" class="btn-primary">
             <i class="fas fa-plus mr-2"></i>Add Rule
         </button>
     </div>
@@ -59,10 +59,10 @@
                 <p class="text-sm text-red-700 dark:text-red-400 mt-1">Immediately block all proxy-managed traffic. Use only in critical situations.</p>
             </div>
             <div class="flex gap-2">
-                <button onclick="emergencyStop()" class="btn-danger">
+                <button type="button" id="btn-emergency-stop" class="btn-danger">
                     <i class="fas fa-stop-circle mr-2"></i>Emergency Stop
                 </button>
-                <button onclick="emergencyResume()" class="btn-secondary">
+                <button type="button" id="btn-emergency-resume" class="btn-secondary">
                     <i class="fas fa-play-circle mr-2"></i>Resume Traffic
                 </button>
             </div>
@@ -72,7 +72,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     async function loadProtection() {
         try {
             const [rules, events] = await Promise.all([
@@ -104,10 +104,10 @@
                 </div>
                 <div class="flex items-center gap-2">
                     <label class="relative inline-flex items-center cursor-pointer">
-                        <input type="checkbox" class="sr-only peer" ${r.enabled ? 'checked' : ''} onchange="toggleRule('${escapeHtml(r.id)}', this.checked)">
+                        <input type="checkbox" data-rule-toggle="${escapeHtml(r.id)}" class="sr-only peer" ${r.enabled ? 'checked' : ''}>
                         <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
                     </label>
-                    <button onclick="deleteRule('${escapeHtml(r.id)}')" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
+                    <button type="button" data-rule-delete="${escapeHtml(r.id)}" class="text-red-600 hover:text-red-700 text-sm">Delete</button>
                 </div>
             </div>
         `).join('');
@@ -134,8 +134,8 @@
                     ${e.resolved
                         ? `<span class="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-green-100 text-green-800">${escapeHtml(e.resolution_action || 'Resolved')}</span>`
                         : `<div class="flex gap-2">
-                               <button onclick="resolveEvent('${escapeHtml(e.id)}', 'approved')" class="text-green-600 hover:text-green-700 text-xs font-medium">Approve</button>
-                               <button onclick="resolveEvent('${escapeHtml(e.id)}', 'rejected')" class="text-red-600 hover:text-red-700 text-xs font-medium">Reject</button>
+                               <button type="button" data-resolve-event="${escapeHtml(e.id)}" data-decision="approved" class="text-green-600 hover:text-green-700 text-xs font-medium">Approve</button>
+                               <button type="button" data-resolve-event="${escapeHtml(e.id)}" data-decision="rejected" class="text-red-600 hover:text-red-700 text-xs font-medium">Reject</button>
                            </div>`}
                 </td>
             </tr>
@@ -180,7 +180,7 @@
                         <label for="rule-enabled" class="text-sm">Enabled</label>
                     </div>
                     <div class="flex justify-end gap-3 pt-4">
-                        <button type="button" onclick="closeModal(this.closest('.fixed'))" class="btn-secondary">Cancel</button>
+                        <button type="button" data-close-modal="true" class="btn-secondary">Cancel</button>
                         <button type="submit" class="btn-primary">Create</button>
                     </div>
                 </form>
@@ -253,6 +253,21 @@
         }
     }
 
+    document.getElementById('btn-create-rule')?.addEventListener('click', showCreateRuleModal);
+    document.getElementById('btn-emergency-stop')?.addEventListener('click', emergencyStop);
+    document.getElementById('btn-emergency-resume')?.addEventListener('click', emergencyResume);
+    document.getElementById('protection-rules')?.addEventListener('change', (e) => {
+        const inp = e.target.closest('[data-rule-toggle]');
+        if (inp) toggleRule(inp.getAttribute('data-rule-toggle'), inp.checked);
+    });
+    document.getElementById('protection-rules')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-rule-delete]');
+        if (btn) deleteRule(btn.getAttribute('data-rule-delete'));
+    });
+    document.getElementById('protection-events')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-resolve-event]');
+        if (btn) resolveEvent(btn.getAttribute('data-resolve-event'), btn.getAttribute('data-decision'));
+    });
     document.getElementById('protection-time-range').addEventListener('change', loadProtection);
     loadProtection();
 </script>

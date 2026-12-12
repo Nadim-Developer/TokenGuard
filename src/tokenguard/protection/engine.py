@@ -119,6 +119,7 @@ class ProtectionEngine:
             "denylist": [],
             "require_approval": [],
             "prompt_injection_action": "warn",
+            "pii_guard_mode": "off",
         }
         if not setting:
             return default_policy
@@ -130,6 +131,7 @@ class ProtectionEngine:
                     "denylist": list(data.get("denylist") or []),
                     "require_approval": list(data.get("require_approval") or []),
                     "prompt_injection_action": str(data.get("prompt_injection_action") or "warn"),
+                    "pii_guard_mode": str(data.get("pii_guard_mode") or "off"),
                 }
         except json.JSONDecodeError:
             pass
@@ -143,6 +145,7 @@ class ProtectionEngine:
                 {str(t).strip() for t in (policy.get("require_approval") or []) if str(t).strip()}
             ),
             "prompt_injection_action": str(policy.get("prompt_injection_action") or "warn"),
+            "pii_guard_mode": str(policy.get("pii_guard_mode") or "off"),
         }
         payload = json.dumps(normalized)
         setting = await session.get(Setting, TOOL_POLICY_KEY)

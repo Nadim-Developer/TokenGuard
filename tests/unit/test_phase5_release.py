@@ -47,5 +47,7 @@ def test_version_single_source_of_truth_and_package_data() -> None:
         "policies.html",
         "mcp.html",
         "projects.html",
+        "keys.html",
+        "prompts.html",
     ):
         assert (templates_dir / name).is_file(), f"Missing template {name}"

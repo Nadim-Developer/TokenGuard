@@ -1,4 +1,4 @@
-# TokenGuard (`v0.3.0`)
+# TokenGuard (`v0.4.0`)
 
 **The Open-Source, Local-First Control Plane for AI Agents**
 
@@ -51,13 +51,14 @@ AI Clients, IDEs, Agents & CI (Cursor · Claude Code · LangGraph · CrewAI · A
         │
         ▼
 TokenGuard Control Plane (FastAPI @ 127.0.0.1:8080)
-  ├── Ingress Middleware (Rate Limit, Concurrency, Streaming Size Limit, CSP Nonce, Sanitized Logs)
+  ├── Ingress Middleware (Rate Limit, Concurrency, Streaming Size Limit, Fail-Closed Content-Length, Strict Nonce CSP)
   ├── Deterministic Handlers (/health*, /metrics, /v1/models local catalog)
+  ├── Virtual Keys, Prompts & DLP (tg-vk-* Budget/RPM/TPM Keys, Versioned {{var}} Prompts, Pre-Upstream Secret/PII Guard)
   ├── Governance & Protection (Scoped USD Quotas, Tool Allow/Deny, Prompt-Injection Guard, Async HITL, Audits)
   ├── Optimization & Cache (Opt-in Normalization, Exact-First & Opt-In Semantic Cache Isolated by Scope)
-  ├── Trace, Replay & Eval Engine (Correlated Spans, Redacted Default Metadata, Deterministic Mock Replay, CLI Evals)
-  ├── Intelligent Router & Adapters (Policy Matching, Fallback, Circuit Breaker)
-  └── MCP Server Gateway (Stdio/HTTP Discovery, Protocol Check, Audited Tool Calls)
+  ├── Trace, Replay & Eval Engine (Correlated Spans, Feedback Scores, Golden Datasets, Deterministic Replay, CLI Evals)
+  ├── Intelligent Router & Adapters (Model Groups, Weighted Splitting, Fallback, Circuit Breaker)
+  └── Unified MCP Gateway (POST /mcp JSON-RPC Aggregator, Stdio/HTTP Discovery, .mcp.json Config, Audited Tool Calls)
         │
         ▼
 Local Deterministic Mock ('tg-mock') · Ollama · OpenAI · Anthropic · Azure · OpenRouter · Plugins

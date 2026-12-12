@@ -56,6 +56,7 @@ class PolicyToolConfig(BaseModel):
     denylist: list[str] = Field(default_factory=list)
     require_approval: list[str] = Field(default_factory=list)
     prompt_injection_action: Literal["off", "warn", "block"] = "warn"
+    pii_guard_mode: Literal["off", "redact", "block"] = "off"
 
 
 class PolicyBundle(BaseModel):

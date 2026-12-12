@@ -226,3 +226,31 @@ async def dashboard_projects(request: Request) -> HTMLResponse:
             "app_version": settings.app_version,
         },
     )
+
+
+@router.get("/keys", response_class=HTMLResponse)
+async def dashboard_keys(request: Request) -> HTMLResponse:
+    """Virtual proxy keys management page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "keys.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )
+
+
+@router.get("/prompts", response_class=HTMLResponse)
+async def dashboard_prompts(request: Request) -> HTMLResponse:
+    """Versioned prompt registry page."""
+    settings = get_settings()
+    return templates.TemplateResponse(
+        request,
+        "prompts.html",
+        {
+            "app_name": settings.app_name,
+            "app_version": settings.app_version,
+        },
+    )

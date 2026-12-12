@@ -19,6 +19,7 @@ from tokenguard.config.settings import get_settings
 from tokenguard.core.audit import record_audit_event
 from tokenguard.core.security import redact_secret_text, validate_provider_url
 from tokenguard.hitl.manager import hitl_manager
+from tokenguard.protection.dlp import sanitize_mcp_payload
 from tokenguard.protection.engine import protection_engine
 from tokenguard.providers.base import SafeHTTPTransport
 from tokenguard.storage.models import MCPServer
@@ -273,6 +274,16 @@ class MCPManager:
             if resps[0].get("error"):
                 raise RuntimeError(str(resps[0]["error"]))
             res = resps[0].get("result", {})
+
+        # Post-tool DLP sanitization before feeding MCP output back into agent context
+        tool_policy = await protection_engine.get_tool_policy(session)
+        dlp_mode = str(tool_policy.get("pii_guard_mode") or "off").lower()
+        dlp_findings: list[str] = []
+        if dlp_mode != "off":
+            cleaned_res, dlp_findings = sanitize_mcp_payload(res)
+            if dlp_mode == "block" and dlp_findings:
+                raise PermissionError(f"MCP tool '{tool_name}' response blocked by DLP: {dlp_findings}")
+            res = cleaned_res
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
         corr_id = f"mcp-{uuid.uuid4().hex[:12]}"

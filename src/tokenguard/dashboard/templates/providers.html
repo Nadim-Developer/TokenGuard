@@ -9,7 +9,7 @@
             <button id="btn-providers-seed-mock" type="button" class="btn-secondary">
                 <i class="fas fa-flask mr-2"></i>Seed Mock Provider
             </button>
-            <button onclick="showCreateProviderModal()" class="btn-primary">
+            <button type="button" id="btn-create-provider" class="btn-primary">
                 <i class="fas fa-plus mr-2"></i>Add Provider
             </button>
         </div>
@@ -37,7 +37,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     async function loadProviders() {
         try {
             const providers = await apiGet('/providers');
@@ -71,16 +71,16 @@
                 </td>
                 <td class="px-4 py-3">
                     <label class="relative inline-flex items-center cursor-pointer">
-                        <input type="checkbox" class="sr-only peer" ${p.enabled ? 'checked' : ''} onchange="toggleProvider('${escapeHtml(p.id)}', this.checked)">
+                        <input type="checkbox" data-provider-toggle="${escapeHtml(p.id)}" class="sr-only peer" ${p.enabled ? 'checked' : ''}>
                         <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
                     </label>
                 </td>
                 <td class="px-4 py-3 text-sm text-gray-900 dark:text-white">${escapeHtml(p.priority)}</td>
                 <td class="px-4 py-3">
                     <div class="flex items-center gap-2">
-                        <button onclick="testProvider('${escapeHtml(p.id)}')" class="text-primary-600 hover:text-primary-700 text-sm" title="Test">Test</button>
-                        <button onclick="editProvider('${escapeHtml(p.id)}')" class="text-gray-600 hover:text-gray-700 text-sm" title="Edit">Edit</button>
-                        <button onclick="deleteProvider('${escapeHtml(p.id)}')" class="text-red-600 hover:text-red-700 text-sm" title="Delete">Delete</button>
+                        <button type="button" data-provider-test="${escapeHtml(p.id)}" class="text-primary-600 hover:text-primary-700 text-sm" title="Test">Test</button>
+                        <button type="button" data-provider-edit="${escapeHtml(p.id)}" class="text-gray-600 hover:text-gray-700 text-sm" title="Edit">Edit</button>
+                        <button type="button" data-provider-delete="${escapeHtml(p.id)}" class="text-red-600 hover:text-red-700 text-sm" title="Delete">Delete</button>
                     </div>
                 </td>
             </tr>
@@ -124,7 +124,7 @@
                         </label>
                     </div>
                     <div class="flex justify-end gap-3 pt-4">
-                        <button type="button" onclick="closeModal(this.closest('.fixed'))" class="btn-secondary">Cancel</button>
+                        <button type="button" data-close-modal="true" class="btn-secondary">Cancel</button>
                         <button type="submit" class="btn-primary">Save</button>
                     </div>
                 </form>
@@ -139,17 +139,7 @@
                 await apiPost('/providers', data);
                 showToast('Provider created', 'success');
                 closeModal(modal);
-                document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
-        try {
-            await apiPost('/onboarding/seed-mock', {});
-            showToast('Local mock provider seeded', 'success');
-            loadProviders();
-        } catch (error) {
-            showToast('Failed to seed mock provider: ' + error.message, 'error');
-        }
-    });
-
-    loadProviders();
+                loadProviders();
             } catch (error) {
                 showToast('Failed to create provider: ' + error.message, 'error');
             }
@@ -162,17 +152,7 @@
             showToast('Provider updated', 'success');
         } catch (error) {
             showToast('Failed to update provider', 'error');
-            document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
-        try {
-            await apiPost('/onboarding/seed-mock', {});
-            showToast('Local mock provider seeded', 'success');
             loadProviders();
-        } catch (error) {
-            showToast('Failed to seed mock provider: ' + error.message, 'error');
-        }
-    });
-
-    loadProviders();
         }
     }
 
@@ -186,17 +166,7 @@
             } else {
                 showToast('Test failed: ' + (result.error || 'Unknown error'), 'error');
             }
-            document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
-        try {
-            await apiPost('/onboarding/seed-mock', {});
-            showToast('Local mock provider seeded', 'success');
             loadProviders();
-        } catch (error) {
-            showToast('Failed to seed mock provider: ' + error.message, 'error');
-        }
-    });
-
-    loadProviders();
         } catch (error) {
             showToast('Test failed: ' + error.message, 'error');
         }
@@ -273,17 +243,7 @@
                     await apiPatch(`/providers/${encodeURIComponent(id)}`, payload);
                     showToast('Provider updated successfully', 'success');
                     closeModal(modal);
-                    document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
-        try {
-            await apiPost('/onboarding/seed-mock', {});
-            showToast('Local mock provider seeded', 'success');
-            loadProviders();
-        } catch (error) {
-            showToast('Failed to seed mock provider: ' + error.message, 'error');
-        }
-    });
-
-    loadProviders();
+                    loadProviders();
                 } catch (err) {
                     showToast('Failed to update provider: ' + err.message, 'error');
                 }
@@ -298,22 +258,13 @@
         try {
             await apiDelete(`/providers/${id}`);
             showToast('Provider deleted', 'success');
-            document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
-        try {
-            await apiPost('/onboarding/seed-mock', {});
-            showToast('Local mock provider seeded', 'success');
             loadProviders();
-        } catch (error) {
-            showToast('Failed to seed mock provider: ' + error.message, 'error');
-        }
-    });
-
-    loadProviders();
         } catch (error) {
             showToast('Failed to delete provider', 'error');
         }
     }
 
+    document.getElementById('btn-create-provider')?.addEventListener('click', showCreateProviderModal);
     document.getElementById('btn-providers-seed-mock')?.addEventListener('click', async () => {
         try {
             await apiPost('/onboarding/seed-mock', {});
@@ -322,6 +273,18 @@
         } catch (error) {
             showToast('Failed to seed mock provider: ' + error.message, 'error');
         }
+    });
+    document.getElementById('providers-table')?.addEventListener('change', (e) => {
+        const inp = e.target.closest('[data-provider-toggle]');
+        if (inp) toggleProvider(inp.getAttribute('data-provider-toggle'), inp.checked);
+    });
+    document.getElementById('providers-table')?.addEventListener('click', (e) => {
+        const testBtn = e.target.closest('[data-provider-test]');
+        if (testBtn) { testProvider(testBtn.getAttribute('data-provider-test')); return; }
+        const editBtn = e.target.closest('[data-provider-edit]');
+        if (editBtn) { editProvider(editBtn.getAttribute('data-provider-edit')); return; }
+        const delBtn = e.target.closest('[data-provider-delete]');
+        if (delBtn) deleteProvider(delBtn.getAttribute('data-provider-delete'));
     });
 
     loadProviders();

@@ -1,6 +1,6 @@
-# TokenGuard — Remaining Roadmap (`Post-0.2.0`)
+# TokenGuard — Remaining Roadmap (`Post-0.4.0`)
 
-All items previously targeted for short- and medium-term delivery (provider edit modals, upstream `/models` discovery sync, Anthropic non-streaming response normalization, opt-in live-provider integration tests, opt-in semantic cache, true async `asyncio.Event` HITL wait gate, and SQLAlchemy 2.x / `mypy` verification) are now **complete in `0.2.0`**.
+All items targeted in the `0.2.0`–`0.4.0` security, control-plane, and competitor-parity releases (virtual proxy keys, weighted model groups, pre-upstream/MCP DLP, versioned prompt registry, trace feedback scores & golden datasets, unified `/mcp` JSON-RPC aggregator, CSP nonce template hardening, and SQLAlchemy 2.x / `mypy` verification) are now **complete in `0.4.0`**.
 
 The items below remain intentionally scoped for future releases:
 

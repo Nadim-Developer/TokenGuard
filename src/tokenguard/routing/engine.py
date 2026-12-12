@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import random
 from typing import Any
 
 from sqlalchemy import func, select
@@ -74,6 +76,7 @@ class RoutingEngine:
                 estimated_tokens=estimated_tokens,
             ):
                 candidates: list[tuple[Provider, str | None]] = []
+                cand_weights: list[float] = []
                 for cand in policy.candidates or []:
                     if not isinstance(cand, dict):
                         continue
@@ -85,10 +88,18 @@ class RoutingEngine:
                     if not self._is_compatible(model_meta, reqs):
                         continue
                     candidates.append((prov, cand_model))
+                    cand_weights.append(max(0.01, float(cand.get("weight", 1.0))))
 
                 strategy = conds.get("strategy") or (policy.fallback_rules or {}).get("strategy")
                 if candidates and strategy in ("cost", "latency"):
                     candidates = await self._sort_by_strategy(session, candidates, strategy, catalog_by_key)
+                elif len(candidates) > 1 and (
+                    strategy == "weighted"
+                    or any(isinstance(c, dict) and "weight" in c for c in policy.candidates or [])
+                ):
+                    candidates = self._weighted_order(
+                        candidates, cand_weights, seed_str=headers_lower.get("x-tokenguard-route-seed")
+                    )
 
                 if candidates:
                     fallback_rules = policy.fallback_rules or {}
@@ -186,6 +197,30 @@ class RoutingEngine:
         return candidates
 
     @staticmethod
+    def _weighted_order(
+        candidates: list[tuple[Provider, str | None]],
+        weights: list[float],
+        seed_str: str | None = None,
+    ) -> list[tuple[Provider, str | None]]:
+        """Pick primary candidate proportionally by weight, keeping remaining items as ordered fallbacks."""
+        total = sum(weights)
+        if total <= 0:
+            return candidates
+        if seed_str is not None:
+            digest = hashlib.sha256(seed_str.encode("utf-8")).digest()
+            pick_val = (int.from_bytes(digest[:8], "big") / float(1 << 64)) * total
+        else:
+            pick_val = random.uniform(0.0, total)
+        cumulative = 0.0
+        primary_idx = 0
+        for idx, w in enumerate(weights):
+            cumulative += w
+            if pick_val <= cumulative:
+                primary_idx = idx
+                break
+        return [candidates[primary_idx], *[c for i, c in enumerate(candidates) if i != primary_idx]]
+
+    @staticmethod
     def _matches_conditions(
         conditions: dict[str, Any],
         requested_model: str | None,
@@ -197,7 +232,16 @@ class RoutingEngine:
             return True
 
         cond_model = conditions.get("model")
-        if cond_model and requested_model != cond_model:
+        model_alias = conditions.get("model_alias")
+        model_aliases = conditions.get("model_aliases")
+        accepted_models: set[str] = set()
+        if cond_model:
+            accepted_models.add(str(cond_model))
+        if model_alias:
+            accepted_models.add(str(model_alias))
+        if isinstance(model_aliases, list):
+            accepted_models.update(str(m) for m in model_aliases if m)
+        if accepted_models and (requested_model or "") not in accepted_models:
             return False
 
         prefix = conditions.get("model_prefix")

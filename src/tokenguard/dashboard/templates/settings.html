@@ -29,7 +29,7 @@
                 <input type="checkbox" id="setting-bind-localhost" class="rounded" checked>
                 <label for="setting-bind-localhost" class="text-sm">Bind to localhost only (security)</label>
             </div>
-            <button onclick="saveGeneralSettings()" class="btn-primary">Save General Settings</button>
+            <button type="button" id="btn-save-general" class="btn-primary">Save General Settings</button>
         </div>
     </div>
 
@@ -49,7 +49,7 @@
                 <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Max Log Body Chars</label>
                 <input type="number" id="setting-max-log-chars" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="2000">
             </div>
-            <button onclick="saveSecuritySettings()" class="btn-primary">Save Security Settings</button>
+            <button type="button" id="btn-save-security" class="btn-primary">Save Security Settings</button>
         </div>
     </div>
 
@@ -73,7 +73,7 @@
                 <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Request Retention (days)</label>
                 <input type="number" id="setting-retention-days" class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white" value="30">
             </div>
-            <button onclick="saveStorageSettings()" class="btn-primary">Save Storage Settings</button>
+            <button type="button" id="btn-save-storage" class="btn-primary">Save Storage Settings</button>
         </div>
     </div>
 
@@ -81,10 +81,10 @@
     <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-6">
         <h3 class="text-lg font-semibold text-red-800 dark:text-red-300 mb-4">Danger Zone</h3>
         <div class="space-y-4">
-            <button onclick="exportData()" class="btn-secondary">
+            <button type="button" id="btn-export-data" class="btn-secondary">
                 <i class="fas fa-download mr-2"></i>Export All Data
             </button>
-            <button onclick="deleteAllData()" class="btn-danger">
+            <button type="button" id="btn-delete-all-data" class="btn-danger">
                 <i class="fas fa-trash mr-2"></i>Delete All Local Data
             </button>
         </div>
@@ -93,7 +93,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ request.state.csp_nonce | default('') }}">
     async function loadSettings() {
         try {
             const settings = await apiGet('/settings');
@@ -172,6 +172,12 @@
             showToast('Failed to delete data: ' + error.message, 'error');
         }
     }
+
+    document.getElementById('btn-save-general')?.addEventListener('click', saveGeneralSettings);
+    document.getElementById('btn-save-security')?.addEventListener('click', saveSecuritySettings);
+    document.getElementById('btn-save-storage')?.addEventListener('click', saveStorageSettings);
+    document.getElementById('btn-export-data')?.addEventListener('click', exportData);
+    document.getElementById('btn-delete-all-data')?.addEventListener('click', deleteAllData);
 
     loadSettings();
 </script>

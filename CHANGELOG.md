@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0] - 2026-12-10 (Competitor Feature Parity & Dashboard Security Hardening)
+
+### Added — Gateway, Guardrails, Prompts, Datasets & Unified MCP
+- **Scoped Virtual Proxy Keys (`VirtualKey`, `src/tokenguard/core/virtual_keys.py`)**: Issue `tg-vk-...` proxy keys hashed at rest (SHA-256) with tenant scoping, model allowlists (`403 VIRTUAL_KEY_MODEL_FORBIDDEN`), per-key sliding-window RPM/TPM limits (`429`), hard USD spend caps (`403 VIRTUAL_KEY_BUDGET_EXCEEDED`), and automatic `budget_fallback_model` downgrade (`X-TokenGuard-Budget-Fallback`), stripped before upstream forwarding. Exposed via `/api/v1/virtual-keys*`, `tokenguard keys create|list|revoke`, and `/dashboard/keys`.
+- **Model Groups & Weighted Traffic Splitting (`src/tokenguard/routing/engine.py`)**: Added `model_alias` / `model_aliases` condition matching and deterministic seeded weighted candidate ordering (`strategy: "weighted"`, `x-tokenguard-route-seed`) with capability-aware fallback.
+- **Pre-Upstream & MCP PII/Secret DLP Guardrail (`src/tokenguard/protection/dlp.py`)**: Added `pii_guard_mode` (`off` | `redact` | `block`) in tool governance policies and `/dashboard/policies` to detect/redact/block AWS keys, `sk-` keys, GitHub tokens, Bearer headers, SSNs, emails, and cards before upstream transmission (`X-TokenGuard-DLP-Redacted`) and sanitize MCP tool outputs in `mcp/manager.py`.
+- **Versioned Prompt Registry & Labels (`PromptTemplate`, `src/tokenguard/core/prompts.py`)**: Added immutable numbered prompt versions, mutable release labels (e.g., `production`), safe `{{var}}` placeholder substitution, CLI `tokenguard prompts create|list|render`, `/api/v1/prompts*`, `/dashboard/prompts`, and native `tokenguard_prompt` injection in `/v1/chat/completions` (`X-TokenGuard-Prompt-Version`).
+- **Trace Feedback Scores & One-Click Golden Datasets (`TraceScore`, `Dataset`, `DatasetItem`, `src/tokenguard/traces/datasets.py`)**: Added trace quality scoring (`/api/v1/traces/{id}/scores`), one-click trace-to-dataset curation (`/api/v1/traces/{id}/dataset`), dataset eval runs (`/api/v1/datasets/{id}/run`), and interactive buttons inside `/dashboard/traces`.
+- **Unified MCP JSON-RPC Gateway (`POST /mcp`, `src/tokenguard/mcp/gateway.py`)**: Added single authenticated MCP aggregator endpoint routing `{server}__{tool}` calls across active MCP servers with denylist/allowlist filtering, HITL, DLP, and tracing, plus ready-to-paste `.mcp.json` export at `GET /api/v1/mcp/client-config` and `/dashboard/mcp`.
+- **Database Schema Migration (`alembic/versions/20261210_000004_competitor_features.py`)**: Added `virtual_keys`, `prompt_templates`, `trace_scores`, `datasets`, and `dataset_items`.
+
+### Fixed — Security, Protocol Validation & Dashboard UX Bugs
+- **Strict Nonce CSP & Zero Inline Event Handlers**: Added `nonce="{{ request.state.csp_nonce }}"` to every inline `<script>` and converted all `onclick=`/`onchange=` attributes to delegated event listeners across all 18 dashboard templates, plus cleaned duplicate listener bindings in `providers.html`.
+- **Malformed `Content-Length` Fail-Closed (`src/tokenguard/proxy/middleware.py`)**: Rejected non-numeric or negative `Content-Length` headers with `400 {"error": "Invalid Content-Length header"}` instead of silently ignoring parse errors.
+- **Malformed Request Shape Guard (`src/tokenguard/proxy/router.py`)**: Rejected non-list `messages` and `tools` payloads cleanly with HTTP `400` instead of surfacing downstream `TypeError` failures.
+
 ## [0.3.0] - 2026-12-08 (Local-First AI Agent Control Plane)
 
 ### Added — First-Run, Mock Provider & Agent Workflow (Phases 0–2)
